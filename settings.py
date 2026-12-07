@@ -1,19 +1,79 @@
 # settings.py — Константы, конфиг, сохранение/загрузка
+import copy
 import json
 import os
 import sys
+import tempfile
+
+APP_NAME = "botyarapong"
+DEFAULT_VERSION = "1.0.0"
+
 
 # === ПУТИ ===
-if getattr(sys, 'frozen', False):
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+def get_resource_base_dir():
+    """Базовая директория ресурсов (обычный запуск и PyInstaller/frozen)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return meipass
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
 
-SAVES_DIR = os.path.join(BASE_DIR, "saves")
-SETTINGS_FILE = os.path.join(SAVES_DIR, "settings.json")
 
-# Путь к эмодзи-шрифту (скачивается или берётся из системы)
-EMOJI_FONT_PATH = os.path.join(BASE_DIR, "NotoColorEmoji.ttf")
+def resource_path(*parts):
+    """Абсолютный путь к ресурсу внутри проекта или собранного бандла."""
+    return os.path.join(get_resource_base_dir(), *parts)
+
+
+def get_app_version():
+    """Версия приложения (из файла VERSION в сборке или по умолчанию)."""
+    version_file = resource_path("VERSION")
+    try:
+        if os.path.isfile(version_file):
+            with open(version_file, "r", encoding="utf-8") as f:
+                ver = f.read().strip().lstrip("v")
+            if ver:
+                return ver
+    except OSError:
+        pass
+    return DEFAULT_VERSION
+
+
+def get_config_dir(app_name=APP_NAME):
+    """Директория конфигураций ОС (Linux/macOS/Windows)."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA", "").strip()
+        if not base:
+            base = os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+        return os.path.join(base, app_name)
+
+    if sys.platform == "darwin":
+        return os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support", app_name
+        )
+
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg and os.path.isabs(xdg):
+        base = xdg
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, app_name)
+
+
+def _get_legacy_settings_file():
+    """Старый путь сохранения (saves/settings.json рядом с проектом/exe)."""
+    if getattr(sys, "frozen", False):
+        legacy_base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        legacy_base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(legacy_base, "saves", "settings.json")
+
+
+BASE_DIR = get_resource_base_dir()
+APP_VERSION = get_app_version()
+CONFIG_DIR = get_config_dir()
+SAVES_DIR = CONFIG_DIR  # Алиас для обратной совместимости
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 
 # === ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ ===
 DEFAULT_SETTINGS = {
@@ -182,30 +242,66 @@ TEXT_ICONS = {
 
 
 class Settings:
-    """Менеджер настроек с сохранением/загрузкой"""
+    """Менеджер настроек с сохранением/загрузкой в папку конфигов ОС"""
 
-    def __init__(self):
-        self.data = dict(DEFAULT_SETTINGS)
+    def __init__(self, settings_file=None, legacy_settings_file=None):
+        self.settings_file = settings_file or SETTINGS_FILE
+        if settings_file is None and legacy_settings_file is None:
+            self._legacy_settings_file = _get_legacy_settings_file()
+        else:
+            self._legacy_settings_file = legacy_settings_file
+        self.data = copy.deepcopy(DEFAULT_SETTINGS)
         self.load()
+
+    def _read_file(self, path):
+        with open(path, 'r', encoding='utf-8') as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            for key, value in saved.items():
+                if key in self.data:
+                    self.data[key] = value
+            return True
+        return False
 
     def load(self):
         try:
-            if os.path.exists(SETTINGS_FILE):
-                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                    saved = json.load(f)
-                for key, value in saved.items():
-                    if key in self.data:
-                        self.data[key] = value
+            if os.path.isfile(self.settings_file):
+                self._read_file(self.settings_file)
+                return
+            if (self._legacy_settings_file and
+                    os.path.abspath(self._legacy_settings_file) !=
+                    os.path.abspath(self.settings_file) and
+                    os.path.isfile(self._legacy_settings_file)):
+                if self._read_file(self._legacy_settings_file):
+                    self.save()
         except (json.JSONDecodeError, IOError, OSError):
             pass
 
     def save(self):
+        tmp_path = None
         try:
-            os.makedirs(SAVES_DIR, exist_ok=True)
-            with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.data, f, indent=2, ensure_ascii=False)
+            config_dir = os.path.dirname(os.path.abspath(self.settings_file))
+            if config_dir:
+                os.makedirs(config_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=config_dir,
+                prefix='.settings_',
+                suffix='.tmp',
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                json.dump(self.data, tmp, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, self.settings_file)
         except (IOError, OSError) as e:
-            print(f"Ошибка сохранения настроек: {e}")
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if sys.stderr:
+                print(f"Ошибка сохранения настроек: {e}", file=sys.stderr)
 
     def get(self, key, default=None):
         return self.data.get(key, default)

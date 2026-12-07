@@ -1,20 +1,20 @@
 # fonts.py — Менеджер шрифтов (Inter UI, Geist акценты, Nerd Font иконки)
 import os
 import pygame
-from settings import BASE_DIR
+from settings import resource_path
 
-FONTS_DIR = os.path.join(BASE_DIR, "fonts")
+FONTS_DIR = resource_path("fonts")
 
 FONT_PATHS = {
-    "inter_regular": os.path.join(FONTS_DIR, "Inter", "Inter-Regular.ttf"),
-    "inter_medium": os.path.join(FONTS_DIR, "Inter", "Inter-Medium.ttf"),
-    "inter_semibold": os.path.join(FONTS_DIR, "Inter", "Inter-SemiBold.ttf"),
-    "inter_bold": os.path.join(FONTS_DIR, "Inter", "Inter-Bold.ttf"),
-    "geist_regular": os.path.join(FONTS_DIR, "Geist", "Geist-Regular.ttf"),
-    "geist_medium": os.path.join(FONTS_DIR, "Geist", "Geist-Medium.ttf"),
-    "geist_semibold": os.path.join(FONTS_DIR, "Geist", "Geist-SemiBold.ttf"),
-    "geist_bold": os.path.join(FONTS_DIR, "Geist", "Geist-Bold.ttf"),
-    "nerd": os.path.join(FONTS_DIR, "Symbols", "SymbolsNerdFont-Regular.ttf"),
+    "inter_regular": resource_path("fonts", "Inter", "Inter-Regular.ttf"),
+    "inter_medium": resource_path("fonts", "Inter", "Inter-Medium.ttf"),
+    "inter_semibold": resource_path("fonts", "Inter", "Inter-SemiBold.ttf"),
+    "inter_bold": resource_path("fonts", "Inter", "Inter-Bold.ttf"),
+    "geist_regular": resource_path("fonts", "Geist", "Geist-Regular.ttf"),
+    "geist_medium": resource_path("fonts", "Geist", "Geist-Medium.ttf"),
+    "geist_semibold": resource_path("fonts", "Geist", "Geist-SemiBold.ttf"),
+    "geist_bold": resource_path("fonts", "Geist", "Geist-Bold.ttf"),
+    "nerd": resource_path("fonts", "Symbols", "SymbolsNerdFont-Regular.ttf"),
 }
 
 _font_cache = {}

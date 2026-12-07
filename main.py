@@ -1,9 +1,69 @@
 # main.py — Точка входа
-import pygame
+import os
 import sys
-from settings import settings, MODE_LOCAL, MODE_BOT, MODE_NETWORK
-from menu import Menu
-from game import Game
+
+if any(flag in sys.argv[1:] for flag in ("--version", "--config-dir")):
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+import pygame  # noqa: E402
+from settings import (  # noqa: E402
+    APP_NAME, APP_VERSION, BASE_DIR, CONFIG_DIR,
+    settings, MODE_BOT, MODE_NETWORK,
+)
+from menu import Menu  # noqa: E402
+from game import Game  # noqa: E402
+
+
+def _safe_print(message, stream=None):
+    target = stream if stream is not None else sys.stdout
+    if target is not None:
+        print(message, file=target)
+
+
+def run_self_check():
+    """Проверка ресурсов, шрифтов, путей конфигов и сетевых модулей."""
+    from fonts import FONT_PATHS
+    import simple_websocket  # noqa: F401
+    import socketio
+    import websocket  # noqa: F401
+    from werkzeug.serving import make_server  # noqa: F401
+
+    pygame.font.init()
+    try:
+        missing = [
+            f"{key}: {path}"
+            for key, path in FONT_PATHS.items()
+            if not os.path.isfile(path)
+        ]
+        if missing:
+            _safe_print(
+                "Missing font resources:\n  " + "\n  ".join(missing),
+                sys.stderr,
+            )
+            return 1
+
+        for key, path in FONT_PATHS.items():
+            pygame.font.Font(path, 16)
+        pygame.font.Font(None, 24)
+    finally:
+        pygame.font.quit()
+
+    socketio.Server(async_mode="threading")
+    socketio.Client(reconnection=False)
+
+    if os.path.abspath(CONFIG_DIR) == os.path.abspath(
+        os.path.join(BASE_DIR, "saves")
+    ):
+        _safe_print(
+            f"CONFIG_DIR points into application directory: {CONFIG_DIR}",
+            sys.stderr,
+        )
+        return 1
+
+    _safe_print(f"{APP_NAME} v{APP_VERSION}: self-check OK")
+    _safe_print(f"resources: {BASE_DIR}")
+    _safe_print(f"config:    {CONFIG_DIR}")
+    return 0
 
 
 def create_screen():
@@ -20,7 +80,17 @@ def create_screen():
     return screen
 
 
-def main():
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "--version" in args:
+        _safe_print(f"{APP_NAME} v{APP_VERSION}")
+        return 0
+    if "--config-dir" in args:
+        _safe_print(CONFIG_DIR)
+        return 0
+    if "--check" in args:
+        return run_self_check()
+
     pygame.init()
     screen = create_screen()
     clock = pygame.time.Clock()
@@ -176,4 +246,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

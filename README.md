@@ -4,6 +4,7 @@
 
 
 ![Python CI](https://github.com/dimasbotyara/botyarapong/actions/workflows/python-app.yml/badge.svg)
+![Release CI](https://github.com/dimasbotyara/botyarapong/actions/workflows/release.yml/badge.svg)
 ![Python 3.10](https://img.shields.io/badge/Python-3.10-blue?logo=python&logoColor=white)
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white)
@@ -36,11 +37,16 @@
 
 ## 📦 Installation
 
-### Prerequisites
+### Prebuilt Releases (Recommended)
+Download the ready-to-run archive for **Windows**, **Linux**, or **macOS** from the [Releases](../../releases) page, extract it, and run `botyarapong`.
+
+### From Source
+
+#### Prerequisites
 - Python **3.10** or higher (tested on 3.10, 3.11, 3.12)
 - pip package manager
 
-### Setup
+#### Setup
 
 ```bash
 # Clone the repository
@@ -57,6 +63,24 @@ pip install -r requirements.txt
 # Run the game
 python main.py
 ```
+
+### Building Standalone Executable Locally
+
+```bash
+pip install -r requirements.txt pyinstaller
+pyinstaller --clean --noconfirm botyarapong.spec
+```
+
+### Creating a Release (Automated CI)
+
+Pushing a version tag matching `v*` (for example `v1.0.0`, `v1.1.0`, or a pre-release like `v1.1.0-beta.1`) automatically triggers `.github/workflows/release.yml`:
+
+```bash
+git tag -a v1.0.0 -m "Release v1.0.0"
+git push origin v1.0.0
+```
+
+The workflow runs tests, builds executables with bundled fonts for **Linux**, **Windows**, and **macOS**, runs `--check` smoke tests on each binary, generates `SHA256SUMS.txt`, and publishes a GitHub Release with auto-generated release notes.
 
 ---
 
@@ -228,9 +252,10 @@ def test_settings_save_load():
 botyarapong/
 ├── .github/
 │   └── workflows/
-│       └── python-app.yml    # GitHub Actions CI
+│       ├── python-app.yml     # GitHub Actions CI (tests & lint)
+│       └── release.yml        # Automated tag-based releases
 ├── main.py                    # Entry point
-├── settings.py                # Constants, config, save/load
+├── settings.py                # Constants, resource paths, OS config save/load
 ├── menu.py                    # Main menu, settings, color picker
 ├── game.py                    # Core game logic, states
 ├── objects.py                 # Paddle, Ball, collisions
@@ -242,24 +267,29 @@ botyarapong/
 ├── i18n.py                    # Internationalization (EN/RU)
 ├── icons.py                   # Nerd Font icons
 ├── fonts.py                   # Font manager
+├── botyarapong.spec           # PyInstaller build specification
 ├── requirements.txt           # Python dependencies
+├── tests/                     # Automated tests
 ├── README.md                  # You're reading this 😉
 ├── LICENSE                    # MIT License
 ├── .gitignore
-├── fonts/                     # Bundled fonts
-│   ├── Inter/                 # UI font
-│   ├── Geist/                 # Accent font
-│   └── Symbols/               # Nerd Font for icons
-└── saves/
-    ├── .gitkeep
-    └── settings.json          # Auto-generated user settings
+└── fonts/                     # Bundled fonts
+    ├── Inter/                 # UI font
+    ├── Geist/                 # Accent font
+    └── Symbols/               # Nerd Font for icons
 ```
 
 ---
 
 ## ⚙️ Settings
 
-All settings are saved automatically to `saves/settings.json`:
+All settings are saved automatically to your OS config directory (you can print the exact path with `python main.py --config-dir`):
+
+- **Linux:** `$XDG_CONFIG_HOME/botyarapong/settings.json` (default `~/.config/botyarapong/settings.json`)
+- **Windows:** `%APPDATA%\botyarapong\settings.json`
+- **macOS:** `~/Library/Application Support/botyarapong/settings.json`
+
+If an older `saves/settings.json` file exists in the project directory, it is automatically imported and migrated to the OS config folder on first launch.
 
 ```json
 {

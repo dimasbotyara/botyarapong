@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and release (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    name: Verify (${{ inputs.tag || github.ref_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag format
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG (expected format like v1.0.0)" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest flake8
+
+      - name: Lint critical issues
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+
+      - name: Check syntax
+        run: |
+          python -m compileall -q .
+
+      - name: Run tests and self-check
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          pytest
+          python main.py --check
+
+  build:
+    name: Build (${{ matrix.os_label }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os_label: linux
+          - runner: windows-latest
+            os_label: windows
+          - runner: macos-latest
+            os_label: macos
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install "pyinstaller>=6.0,<7.0"
+
+      - name: Write build VERSION file
+        run: |
+          python -c "import os; open('VERSION', 'w', encoding='utf-8').write(os.environ['RELEASE_TAG'].lstrip('v') + '\n')"
+
+      - name: Build executable with PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm botyarapong.spec
+
+      - name: Smoke test Linux executable
+        if: matrix.os_label == 'linux'
+        shell: bash
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          ./dist/botyarapong --version
+          ./dist/botyarapong --check
+
+      - name: Smoke test macOS app bundle
+        if: matrix.os_label == 'macos'
+        shell: bash
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          ./dist/botyarapong.app/Contents/MacOS/botyarapong --version
+          ./dist/botyarapong.app/Contents/MacOS/botyarapong --check
+
+      - name: Smoke test Windows executable
+        if: matrix.os_label == 'windows'
+        shell: pwsh
+        run: |
+          $env:SDL_VIDEODRIVER = "dummy"
+          $env:SDL_AUDIODRIVER = "dummy"
+          $ver = Start-Process -FilePath "dist\botyarapong.exe" -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput "ver_out.txt" -RedirectStandardError "ver_err.txt"
+          Get-Content "ver_out.txt" -ErrorAction SilentlyContinue
+          Get-Content "ver_err.txt" -ErrorAction SilentlyContinue
+          if ($ver.ExitCode -ne 0) {
+            Write-Error "Version check failed with exit code $($ver.ExitCode)"
+            exit $ver.ExitCode
+          }
+          $chk = Start-Process -FilePath "dist\botyarapong.exe" -ArgumentList "--check" -Wait -PassThru -RedirectStandardOutput "chk_out.txt" -RedirectStandardError "chk_err.txt"
+          Get-Content "chk_out.txt" -ErrorAction SilentlyContinue
+          Get-Content "chk_err.txt" -ErrorAction SilentlyContinue
+          if ($chk.ExitCode -ne 0) {
+            Write-Error "Self-check failed with exit code $($chk.ExitCode)"
+            exit $chk.ExitCode
+          }
+
+      - name: Package Linux archive
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          ARCH="$(uname -m)"
+          mkdir -p stage/botyarapong artifacts
+          cp dist/botyarapong README.md LICENSE stage/botyarapong/
+          chmod +x stage/botyarapong/botyarapong
+          tar -C stage -czf "artifacts/botyarapong-${RELEASE_TAG}-linux-${ARCH}.tar.gz" botyarapong
+          ls -lh artifacts/
+
+      - name: Package macOS archive
+        if: matrix.os_label == 'macos'
+        shell: bash
+        run: |
+          ARCH="$(uname -m)"
+          mkdir -p stage/botyarapong artifacts
+          ditto dist/botyarapong.app stage/botyarapong/botyarapong.app
+          cp README.md LICENSE stage/botyarapong/
+          ditto -c -k --keepParent stage/botyarapong "artifacts/botyarapong-${RELEASE_TAG}-macos-${ARCH}.zip"
+          ls -lh artifacts/
+
+      - name: Package Windows archive
+        if: matrix.os_label == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage\botyarapong, artifacts | Out-Null
+          Copy-Item dist\botyarapong.exe, README.md, LICENSE -Destination stage\botyarapong\
+          $archive = "artifacts\botyarapong-$env:RELEASE_TAG-windows-x86_64.zip"
+          Compress-Archive -Path stage\botyarapong -DestinationPath $archive -Force
+          Get-ChildItem artifacts\
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: botyarapong-${{ matrix.os_label }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum botyarapong-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "botyarapong $RELEASE_TAG" \
+              --verify-tag \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
