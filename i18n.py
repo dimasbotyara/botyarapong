@@ -1,4 +1,4 @@
-from settings import settings
+from settings import APP_VERSION, settings
 
 # Языки
 LANG_EN = "en"
@@ -32,8 +32,8 @@ STRINGS = {
         "ru": "[icon:exit]  Выход",
     },
     "main.version": {
-        "en": "v1.0",
-        "ru": "v1.0",
+        "en": f"v{APP_VERSION}",
+        "ru": f"v{APP_VERSION}",
     },
 
     # === SETTINGS ===

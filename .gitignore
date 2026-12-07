@@ -59,6 +59,8 @@ logs/
 # === PyInstaller ===
 *.manifest
 *.spec
+!botyarapong.spec
+/VERSION
 
 # === Testing ===
 .pytest_cache/
