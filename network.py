@@ -958,7 +958,7 @@ class GameClient:
                 try:
                     if self.sio.connected:
                         try:
-                            self.sio.disconnect()
+                            self._disconnect_sio()
                         except Exception:
                             pass
                         time.sleep(0.3)
@@ -1011,7 +1011,7 @@ class GameClient:
                             time.time() - self.last_pong_time > PING_TIMEOUT):
                         # Похоже, сервер умер
                         try:
-                            self.sio.disconnect()
+                            self._disconnect_sio()
                         except Exception:
                             pass
                         self._on_disconnect()
@@ -1039,14 +1039,14 @@ class GameClient:
             # Неудача: не оставляем полуоткрытый сокет и не занимаем
             # слот на сервере «призраком» без пинг-цикла.
             try:
-                self.sio.disconnect()
+                self._disconnect_sio()
             except Exception:
                 pass
             return False
         except Exception as e:
             print(f"Connection failed: {e}", file=sys.stderr)
             try:
-                self.sio.disconnect()
+                self._disconnect_sio()
             except Exception:
                 pass
             return False
@@ -1077,16 +1077,37 @@ class GameClient:
         except Exception:
             pass
         try:
-            self.sio.disconnect()
+            self._disconnect_sio()
         except Exception:
             pass
+
+    def _disconnect_sio(self, timeout=3.0):
+        """Отключение сокета с ограниченной ожиданием.
+
+        engineio Client.disconnect() без таймаута ждёт завершения
+        потока чтения (read_loop_task.join()): при гонке connect/
+        disconnect поток чтения может не завершиться никогда, и
+        вызывающий поток (UI, тест) виснет навсегда. Событие
+        'disconnect' при этом срабатывает ДО join'а, поэтому просто
+        не ждём дольше timeout и не даём зависшему отключению
+        блокировать игру.
+        """
+        def _run():
+            try:
+                self.sio.disconnect()
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout)
 
     def disconnect(self):
         self.gave_up = True
         self.waiting_reconnect = False
         self.connected = False
         try:
-            self.sio.disconnect()
+            self._disconnect_sio()
         except Exception:
             pass
 

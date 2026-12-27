@@ -134,7 +134,11 @@ class TestDiscovery:
             wait_for(lambda: disc.last_error is not None,
                      timeout=5, desc="discovery bind error")
             assert not disc.running
-            assert not disc._thread.is_alive()
+            # last_error выставляется раньше завершения потока:
+            # ждём фактического выхода, а не проверяем is_alive()
+            # в случайный момент.
+            wait_for(lambda: not disc._thread.is_alive(),
+                     timeout=2, desc="listener thread exit")
         finally:
             disc.stop()
             occupier.close()
@@ -205,7 +209,10 @@ class TestReconnect:
         server.on_client_reconnect = lambda: reconnected.append(True)
         client.on_reconnect_callback = lambda: reconnected.append(True)
 
-        client.sio.disconnect()  # обрыв без вежливого client_disconnect
+        # Обрыв без вежливого client_disconnect. Ожидание ограничено:
+        # голый sio.disconnect() внутри join'ит поток чтения engineio
+        # без таймаута и на медленном раннере вешал тест навсегда.
+        client._disconnect_sio()
 
         wait_for(lambda: client.connected and reconnected,
                  timeout=15, desc="auto reconnect same session")
