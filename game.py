@@ -6,7 +6,7 @@ import random
 from settings import (
     settings, STATE_GAME, STATE_COUNTDOWN, STATE_PAUSED, STATE_GAME_OVER,
     MODE_LOCAL, MODE_BOT, MODE_NETWORK,
-    COLOR_WHITE, COLOR_GRAY, COLOR_BLACK, COLOR_GREEN,
+    COLOR_WHITE, COLOR_GRAY,
     BALL_SIZE_REL,
 )
 from objects import (
@@ -18,7 +18,7 @@ from effects import (
     CountdownDisplay, GoalFlash, PowerupIndicator, BackgroundEffect
 )
 from ai import Bot
-from ui import Button, draw_text_centered, draw_text, render_text
+from ui import Button, draw_text_centered, render_text
 from i18n import t
 
 
@@ -268,6 +268,9 @@ class Game:
         if self.state == STATE_COUNTDOWN:
             if self.countdown.update(dt):
                 self.state = STATE_GAME
+            elif self.is_host and self.network_server:
+                # Синхронизируем счёт/позиции и во время отсчёта
+                self.network_server.send_state(self._serialize_state())
             return
 
         # --- Pause ---
@@ -279,12 +282,21 @@ class Game:
 
         # --- Game Over ---
         if self.state == STATE_GAME_OVER:
+            if self.is_host and self.network_server:
+                # Повторяем финальное состояние: иначе гость, который
+                # переподключился уже после конца матча (или потерял
+                # единственный финальный пакет), навсегда остаётся
+                # в игровом поле.
+                self.network_server.send_state(self._serialize_state())
             return
 
         # --- Playing ---
         if self.state == STATE_GAME:
             if self._goal_freeze > 0:
                 self._goal_freeze -= dt
+                if self.is_host and self.network_server:
+                    self.network_server.send_state(
+                        self._serialize_state())
                 return
             self._update_gameplay(dt)
 
@@ -774,6 +786,14 @@ class Game:
             self.state = STATE_GAME_OVER
             self.winner = state.get('winner') or 0
 
+        # --- Улучшения (хост шлёт, гость применяет; раньше гость их
+        # вообще не видел в сетевом powerup-режиме) ---
+        powerups_data = state.get('powerups')
+        if self.powerup_manager and isinstance(powerups_data, dict):
+            self.powerup_manager.apply_serialized(powerups_data)
+            if powerups_data.get('earthquake_target'):
+                self.shake.start(intensity=8, duration=0.12)
+
         # --- Бомба ---
         if state.get('bomb_flash') and not self._bomb_flash_active:
             self._bomb_flash_active = True
@@ -883,12 +903,22 @@ class Game:
             ball.draw(self.screen)
 
         # ===== РАКЕТКИ =====
+        # В сети соперник-фантом не должен быть виден (и его лазерный
+        # прицел — только свой). В локальных режимах экран общий.
+        viewer_id = 0
+        if self.mode == MODE_NETWORK:
+            viewer_id = 1 if self.is_host else 2
         for paddle in self.paddles:
+            if (viewer_id and paddle.player_id != viewer_id
+                    and paddle.phantom):
+                continue
             paddle.draw(self.screen)
 
         # ===== ЛАЗЕРНЫЙ ПРИЦЕЛ =====
         if self.powerup_manager:
             for paddle in self.paddles:
+                if viewer_id and paddle.player_id != viewer_id:
+                    continue
                 if paddle.laser_sight:
                     self.powerup_manager.draw_laser(
                         self.screen, paddle, self.balls

@@ -133,7 +133,11 @@ def main(argv=None):
             else:
                 result = menu.handle_event(event)
 
-                if result == "apply_settings":
+                if result == "exit":
+                    running = False
+                    break
+
+                elif result == "apply_settings":
                     screen = create_screen()
                     menu = Menu(screen)
 
@@ -238,8 +242,20 @@ def main(argv=None):
 
         pygame.display.flip()
 
-    if game is None:
-        menu.cleanup()
+    # Закрываем сеть в любом случае: раньше при выходе из сетевой
+    # игры через крестик окна сервер/клиент не останавливались штатно.
+    if game is not None:
+        if game.network_server:
+            try:
+                game.network_server.stop()
+            except Exception:
+                pass
+        if game.network_client:
+            try:
+                game.network_client.disconnect()
+            except Exception:
+                pass
+    menu.cleanup()
     settings.save()
     pygame.quit()
     sys.exit()

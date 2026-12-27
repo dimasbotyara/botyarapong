@@ -223,6 +223,14 @@ STRINGS = {
         "en": "Connection failed!",
         "ru": "Ошибка подключения!",
     },
+    "network.host_failed": {
+        "en": "Could not start server (port 5555 busy?)",
+        "ru": "Не удалось запустить сервер (порт 5555 занят?)",
+    },
+    "network.discovery_failed": {
+        "en": "Discovery failed (port 5556 busy?)",
+        "ru": "Не удалось запустить поиск (порт 5556 занят?)",
+    },
     "network.joined": {
         "en": "{name} joined!",
         "ru": "{name} подключился!",

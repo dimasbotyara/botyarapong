@@ -190,6 +190,27 @@ If the connection is lost:
 4. If reconnected — game resumes exactly where it left off
 5. If not — graceful disconnect with score display
 
+### 🛠 Troubleshooting: discovery finds no servers
+
+Auto-discovery is LAN broadcast, so it only works when both players are on
+the same subnet (broadcasts do not cross routers). Discovery uses
+**UDP port 5556**, the game itself uses **TCP port 5555**.
+
+- **Windows Firewall:** the first time the game hosts/is discovered, allow
+  it through the firewall prompt (private network). If discovery still
+  shows nothing, try **Connect by IP** with the host's LAN address
+  (`ipconfig`) — that distinguishes firewall/broadcast issues from
+  connection issues.
+- **"Port busy" messages:** if discovery or hosting reports that port
+  5556/5555 is busy, another copy of the game (or another app) is using
+  it — close it and try again.
+- **VPN / virtual adapters** (VMware, VirtualBox, VPN clients): the host
+  now broadcasts on every local IPv4 interface, but if players are on
+  different virtual/subnet setups, use Connect by IP instead.
+- AP/client isolation on some Wi-Fi routers blocks broadcast between
+  devices — connect both players to the same network with isolation off,
+  or use Connect by IP.
+
 ---
 
 ## 🧪 Development & Testing

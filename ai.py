@@ -1,5 +1,4 @@
 # ai.py — Логика бота (с контролируемыми промахами)
-import math
 import random
 
 
@@ -201,17 +200,29 @@ class Bot:
         target_x = paddle.rel_x
         t = abs((target_x - bx) / vx)
 
-        pred_y = by + vy * t
-
-        # Предсказание отскоков
+        # Предсказание отскоков: честно проходим заданное число стенок.
+        # (Старый цикл отражал позицию до 2 раз даже при
+        #  prediction_bounces=0 и мог не доводить отражение до конца.)
         bounces = self.config["prediction_bounces"]
-        for _ in range(bounces * 2 + 2):
-            if pred_y < 0:
-                pred_y = -pred_y
-            elif pred_y > 1.0:
-                pred_y = 2.0 - pred_y
+        total_dy = vy * t
+        direction = 1 if total_dy >= 0 else -1
+        remaining = abs(total_dy)
+        pred_y = by
+
+        while remaining > 0:
+            wall = 1.0 if direction > 0 else 0.0
+            to_wall = abs(wall - pred_y)
+            if remaining <= to_wall or bounces <= 0:
+                # Не доходим до стенки либо отражения закончились:
+                # уходим в «сырую» позицию (потом clamp), как задумано
+                # для слабых уровней сложности.
+                pred_y += direction * remaining
+                remaining = 0
             else:
-                break
+                pred_y = wall
+                remaining -= to_wall
+                direction *= -1
+                bounces -= 1
 
         return max(0.05, min(0.95, pred_y))
 

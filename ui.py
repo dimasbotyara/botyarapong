@@ -1,10 +1,9 @@
 # ui.py — Кнопки, слайдеры, UI компоненты
 import pygame
 from settings import (
-    COLOR_WHITE, COLOR_BLACK, COLOR_GRAY, COLOR_DARK_GRAY,
-    COLOR_GREEN,
+    COLOR_WHITE, COLOR_BLACK, COLOR_GREEN,
 )
-from fonts import get_ui_font, get_accent_font, render_with_icons
+from fonts import render_with_icons
 
 
 # ===== ЕДИНЫЕ КОНСТАНТЫ ОТСТУПОВ =====
