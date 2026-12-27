@@ -53,4 +53,7 @@ jobs:
         SDL_VIDEODRIVER: dummy
         SDL_AUDIODRIVER: dummy
       run: |
-        pytest --cov=. --cov-report=term-missing
+        # faulthandler_timeout: если тест зависнет, в лог упадёт стек
+        # всех потоков (повтор каждые 180 с) — зависание будет видно
+        # и диагностируемо вместо молчаливого timeout'а job'а.
+        pytest --cov=. --cov-report=term-missing -o faulthandler_timeout=180

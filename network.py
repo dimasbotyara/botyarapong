@@ -111,20 +111,43 @@ def _interfaces_windows():
         sock.close()
 
 
+_LIBC_HANDLE = None
+_LIBC_TRIED = False
+
+
+def _load_libc():
+    """ctypes.util.find_library запускает внешние процессы (ldconfig/gcc)
+    и потому дорог: грузим libc один раз на процесс и кэшируем хэндл.
+    Без кэша каждое перечисление интерфейсов стоило сотни миллисекунд
+    и более под нагрузкой (coverage, медленный раннер)."""
+    global _LIBC_HANDLE, _LIBC_TRIED
+    if not _LIBC_TRIED:
+        _LIBC_TRIED = True
+        try:
+            import ctypes
+            import ctypes.util
+            libname = ctypes.util.find_library("c") or "libc.so.6"
+            _LIBC_HANDLE = ctypes.CDLL(libname, use_errno=True)
+        except Exception:
+            _LIBC_HANDLE = None
+    return _LIBC_HANDLE
+
+
 def _interfaces_posix():
     """Все IPv4-интерфейсы через libc getifaddrs (Linux/macOS/BSD).
     Смещение полей ifaddrs одинаково на этих платформах:
     ifa_next=0, ifa_flags=16, ifa_addr=24, ifa_netmask=32."""
     import ctypes
-    import ctypes.util
 
-    libname = ctypes.util.find_library("c") or "libc.so.6"
-    libc = ctypes.CDLL(libname, use_errno=True)
+    libc = _load_libc()
+    if libc is None:
+        return []
     head = ctypes.c_void_p()
 
     def _ptr_at(base, offset):
-        return ctypes.cast(base + offset,
-                             ctypes.POINTER(ctypes.c_void_p))[0]
+        target = ctypes.cast(base + offset,
+                             ctypes.POINTER(ctypes.c_void_p))
+        return target[0]
 
     def _ipv4_at(sockaddr_ptr):
         if not sockaddr_ptr:
@@ -237,26 +260,57 @@ class ServerDiscovery:
         self.servers = {}
         self.running = False
         self._thread = None
+        self._probe_thread = None
         self.last_error = None
         self._lock = threading.Lock()
         self._sock = None
+        self._stop_event = threading.Event()
+        self._bound_event = threading.Event()
 
     def start_listening(self):
         """Запустить слушатель. Идемпотентно: второй запуск — no-op."""
         if self._thread is not None and self._thread.is_alive():
             return True
         self.last_error = None
+        self._stop_event.clear()
+        self._bound_event.clear()
         self.running = True
         self._thread = threading.Thread(target=self._listen_loop, daemon=True)
         self._thread.start()
+        self._probe_thread = threading.Thread(
+            target=self._probe_loop, daemon=True)
+        self._probe_thread.start()
         return True
 
     def stop(self):
         self.running = False
-        thread = self._thread
-        if (thread is not None and thread.is_alive()
-                and thread is not threading.current_thread()):
-            thread.join(timeout=2.0)
+        self._stop_event.set()
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        current = threading.current_thread()
+        for thread in (self._thread, self._probe_thread):
+            if (thread is not None and thread.is_alive()
+                    and thread is not current):
+                thread.join(timeout=2.0)
+
+    def _probe_loop(self):
+        """Unicast-зондирование в ОТДЕЛЬНОМ потоке, но с того же сокета,
+        что и слушатель (ответы приходят именно на него — порт 5556).
+
+        Раньше зонды слались прямо из цикла прослушивания: перечисление
+        интерфейсов + рассылка по сотням адресов держали поток дольше
+        окна join() в stop(), и поток не завершался после остановки.
+        """
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if (sock is not None and self.running
+                    and self._bound_event.is_set()):
+                self._send_probes(sock)
+            self._stop_event.wait(PROBE_INTERVAL)
 
     def _listen_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -270,10 +324,12 @@ class ServerDiscovery:
                 # вечно показывало «Поиск...». Теперь ошибка видна снаружи.
                 self.last_error = e
                 return
-            sock.settimeout(0.5)
-            next_probe_at = 0.0  # первый раунд — сразу после запуска
+            self._bound_event.set()
+            # Короткий таймаут: поток гарантированно замечает остановку,
+            # даже если close() сокета из другого потока не разбудил recvfrom.
+            sock.settimeout(0.25)
 
-            while self.running:
+            while not self._stop_event.is_set():
                 try:
                     data, addr = sock.recvfrom(1024)
                     msg = data.decode('utf-8', errors='ignore')
@@ -291,7 +347,8 @@ class ServerDiscovery:
                 except socket.timeout:
                     pass
                 except OSError as e:
-                    self.last_error = e
+                    if not self._stop_event.is_set():
+                        self.last_error = e
                     break
                 except Exception:
                     pass
@@ -302,14 +359,10 @@ class ServerDiscovery:
                         ip: info for ip, info in self.servers.items()
                         if now - info["time"] < 5.0
                     }
-
-                # Unicast-зондирование виртуальных LAN: шлём с того же
-                # сокета-слушателя, поэтому ответы приходят сюда же.
-                if now >= next_probe_at:
-                    next_probe_at = now + PROBE_INTERVAL
-                    self._send_probes(sock)
         finally:
             self.running = False
+            self._stop_event.set()
+            self._bound_event.clear()
             self._sock = None
             try:
                 sock.close()
