@@ -260,20 +260,79 @@ class Settings:
             for key, value in saved.items():
                 if key in self.data:
                     self.data[key] = value
+            self._sanitize()
             return True
         return False
+
+    def _sanitize(self):
+        """Отсечь значения с неверными типами из повреждённого конфига.
+
+        Раньше ``{"resolution": "bad"}`` или ``{"last_max_score": "x"}``
+        загружались как есть и роняли игру уже в create_screen()
+        ('size must be two numbers') или при clamp'е.
+        """
+        data = self.data
+        for key, default in DEFAULT_SETTINGS.items():
+            value = data.get(key, default)
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    data[key] = default
+            elif isinstance(default, int):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    data[key] = default
+            elif isinstance(default, str):
+                if not isinstance(value, str):
+                    data[key] = default
+            elif isinstance(default, list):
+                if not isinstance(value, list):
+                    data[key] = copy.deepcopy(default)
+
+        def _valid_color(value):
+            return (isinstance(value, list) and len(value) == 3 and
+                    all(isinstance(c, int) and not isinstance(c, bool)
+                        and 0 <= c <= 255 for c in value))
+
+        for key in ("p1_color", "p2_color"):
+            if not _valid_color(data.get(key)):
+                data[key] = list(DEFAULT_SETTINGS[key])
+
+        res = data.get("resolution")
+        if (not isinstance(res, list) or len(res) != 2 or
+                any(isinstance(v, bool) or not isinstance(v, int)
+                    or not (160 <= v <= 7680) for v in res)):
+            data["resolution"] = list(DEFAULT_SETTINGS["resolution"])
+
+        data["last_max_score"] = max(
+            1, min(21, data["last_max_score"]))
+
+        if data.get("last_game_mode") not in ("normal", "powerups"):
+            data["last_game_mode"] = DEFAULT_SETTINGS["last_game_mode"]
+        if data.get("last_bot_difficulty") not in ("easy", "medium", "hard"):
+            data["last_bot_difficulty"] = \
+                DEFAULT_SETTINGS["last_bot_difficulty"]
+        if data.get("language") not in ("en", "ru"):
+            data["language"] = DEFAULT_SETTINGS["language"]
+
+        name = str(data.get("player_name") or "").strip()
+        data["player_name"] = name[:20] or DEFAULT_SETTINGS["player_name"]
 
     def load(self):
         try:
             if os.path.isfile(self.settings_file):
-                self._read_file(self.settings_file)
-                return
+                try:
+                    if self._read_file(self.settings_file):
+                        return
+                except (json.JSONDecodeError, IOError, OSError):
+                    pass  # пробуем легаси ниже
             if (self._legacy_settings_file and
                     os.path.abspath(self._legacy_settings_file) !=
                     os.path.abspath(self.settings_file) and
                     os.path.isfile(self._legacy_settings_file)):
-                if self._read_file(self._legacy_settings_file):
-                    self.save()
+                try:
+                    if self._read_file(self._legacy_settings_file):
+                        self.save()
+                except (json.JSONDecodeError, IOError, OSError):
+                    pass
         except (json.JSONDecodeError, IOError, OSError):
             pass
 
@@ -376,6 +435,10 @@ class Settings:
     @property
     def bg_effects(self):
         return self.data["bg_effects"]
+
+    @bg_effects.setter
+    def bg_effects(self, value):
+        self.data["bg_effects"] = bool(value)
 
     def get_field_rect(self, screen_w, screen_h):
         target_aspect = FIELD_ASPECT

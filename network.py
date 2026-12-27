@@ -1,7 +1,7 @@
 # network.py — Socket.IO клиент/сервер с переподключением
+import sys
 import threading
 import time
-import json
 import socket
 import socketio
 
@@ -18,6 +18,49 @@ RECONNECT_WINDOW = 15.0       # Окно переподключения (сек)
 RECONNECT_ATTEMPT_INTERVAL = 2.0  # Клиент пробует каждые 2 сек
 
 
+def directed_broadcast_targets():
+    """Адреса broadcast-рассылки: глобальный + направленные по каждому
+    локальному IPv4-интерфейсу (например 192.168.1.255).
+
+    Один лишь 255.255.255.255 система может отправить не через ту сетевую
+    карту (VPN, виртуальные адаптеры, несколько интерфейсов) — тогда
+    обнаружение молча не работает. Направленный broadcast ОС маршрутизирует
+    через соответствующий интерфейс.
+    """
+    targets = {"<broadcast>"}
+    ips = set()
+    try:
+        infos = socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET
+        )
+        for info in infos:
+            if info and info[4]:
+                ips.add(str(info[4][0]))
+    except OSError:
+        pass
+    try:
+        # Имя хоста часто разрешается только в loopback. Основной LAN-IP
+        # узнаём через UDP-"connect" (пакеты не шлются, только выбор
+        # исходящего интерфейса по таблице маршрутизации).
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            ips.add(str(probe.getsockname()[0]))
+        except OSError:
+            pass
+        finally:
+            probe.close()
+    except OSError:
+        pass
+
+    for ip in ips:
+        parts = ip.split(".")
+        if len(parts) != 4 or parts[0] == "127":
+            continue
+        targets.add(".".join(parts[:3] + ["255"]))
+    return targets
+
+
 class ServerDiscovery:
     """UDP-обнаружение серверов в локальной сети"""
 
@@ -25,56 +68,81 @@ class ServerDiscovery:
         self.servers = {}
         self.running = False
         self._thread = None
+        self.last_error = None
+        self._lock = threading.Lock()
+        self._sock = None
 
     def start_listening(self):
+        """Запустить слушатель. Идемпотентно: второй запуск — no-op."""
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        self.last_error = None
         self.running = True
         self._thread = threading.Thread(target=self._listen_loop, daemon=True)
         self._thread.start()
+        return True
 
     def stop(self):
         self.running = False
+        thread = self._thread
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=2.0)
 
     def _listen_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock = sock
         try:
-            sock.bind(('', BROADCAST_PORT))
-        except OSError:
-            return
-        sock.settimeout(0.5)
-
-        while self.running:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                data, addr = sock.recvfrom(1024)
-                msg = data.decode('utf-8', errors='ignore')
-                if msg.startswith("PONG_SERVER:"):
-                    parts = msg.split(":", 2)
-                    if len(parts) >= 2:
-                        name = parts[1]
-                        session_id = parts[2] if len(parts) > 2 else ""
-                        self.servers[addr[0]] = {
-                            "name": name,
-                            "session_id": session_id,
-                            "time": time.time()
-                        }
-            except socket.timeout:
-                pass
+                sock.bind(('', BROADCAST_PORT))
+            except OSError as e:
+                # Раньше ошибка молча терялась: поток умирал, а меню
+                # вечно показывало «Поиск...». Теперь ошибка видна снаружи.
+                self.last_error = e
+                return
+            sock.settimeout(0.5)
+
+            while self.running:
+                try:
+                    data, addr = sock.recvfrom(1024)
+                    msg = data.decode('utf-8', errors='ignore')
+                    if msg.startswith("PONG_SERVER:"):
+                        parts = msg.split(":", 2)
+                        if len(parts) >= 2:
+                            name = parts[1]
+                            session_id = parts[2] if len(parts) > 2 else ""
+                            with self._lock:
+                                self.servers[addr[0]] = {
+                                    "name": name,
+                                    "session_id": session_id,
+                                    "time": time.time()
+                                }
+                except socket.timeout:
+                    pass
+                except OSError as e:
+                    self.last_error = e
+                    break
+                except Exception:
+                    pass
+
+                now = time.time()
+                with self._lock:
+                    self.servers = {
+                        ip: info for ip, info in self.servers.items()
+                        if now - info["time"] < 5.0
+                    }
+        finally:
+            self.running = False
+            self._sock = None
+            try:
+                sock.close()
             except Exception:
                 pass
 
-            now = time.time()
-            self.servers = {
-                ip: info for ip, info in self.servers.items()
-                if now - info["time"] < 5.0
-            }
-
-        try:
-            sock.close()
-        except Exception:
-            pass
-
     def get_servers(self):
-        return dict(self.servers)
+        with self._lock:
+            return {ip: dict(info) for ip, info in self.servers.items()}
 
 
 class ServerBroadcaster:
@@ -87,29 +155,42 @@ class ServerBroadcaster:
         self._thread = None
 
     def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
         self.running = True
         self._thread = threading.Thread(target=self._broadcast_loop, daemon=True)
         self._thread.start()
 
     def stop(self):
         self.running = False
+        thread = self._thread
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=2.0)
 
     def _broadcast_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-        while self.running:
-            try:
-                msg = f"PONG_SERVER:{self.server_name}:{self.session_id}".encode('utf-8')
-                sock.sendto(msg, ('<broadcast>', BROADCAST_PORT))
-            except Exception:
-                pass
-            time.sleep(DISCOVERY_INTERVAL)
+        # ':' в имени игрока ломает разбор «имя:сессия» на другой стороне.
+        name = (str(self.server_name).replace(':', '-')
+                .replace('\r', ' ').replace('\n', ' ').strip()) or "Player"
+        session = str(self.session_id).replace(':', '-')
+        msg = f"PONG_SERVER:{name}:{session}".encode('utf-8')
 
         try:
-            sock.close()
-        except Exception:
-            pass
+            while self.running:
+                for target in directed_broadcast_targets():
+                    try:
+                        sock.sendto(msg, (target, BROADCAST_PORT))
+                    except Exception:
+                        pass
+                time.sleep(DISCOVERY_INTERVAL)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 # === Game Server ===
@@ -157,6 +238,8 @@ class GameServer:
         self.running = False
         self._thread = None
         self._monitor_thread = None
+        self._server = None
+        self.start_error = None
         self.broadcaster = ServerBroadcaster(player_name, self.session_id)
 
         self._setup_events()
@@ -179,17 +262,32 @@ class GameServer:
 
         @self.sio.on('join')
         def on_join(sid, data):
-            requested_session = data.get('session_id', '')
+            if not isinstance(data, dict):
+                data = {}
+            requested_session = data.get('session_id', '') or ''
+            name = data.get('name', '') or ''
 
-            # Проверяем — это переподключение или новый клиент
-            if (requested_session == self.session_id and
-                    self.waiting_reconnect and
-                    self.client_name == data.get('name', '')):
-                # ПЕРЕПОДКЛЮЧЕНИЕ
+            # Тот же игрок (сессия + имя совпали) — переподключение.
+            # Принимаем даже если сервер ещё не заметил разрыв старого
+            # сокета: раньше клиент в этот момент получал «Server is busy»
+            # и навсегда сдавался, хотя сервер принял бы его секундами позже.
+            is_same_player = (bool(requested_session) and
+                              requested_session == self.session_id and
+                              bool(name) and
+                              name == self.client_name)
+            # Слот свободен только когда никто не подключён и никто не
+            # ожидается обратно в окне переподключения.
+            slot_free = self.client_sid is None and not self.waiting_reconnect
+
+            if is_same_player:
+                # ПЕРЕПОДКЛЮЧЕНИЕ (в т.ч. захват устаревшего sid)
                 self.client_sid = sid
+                self.client_color = data.get('color', self.client_color)
                 self.connected = True
                 self.waiting_reconnect = False
+                self.gave_up = False
                 self.disconnected_since = 0
+                self.reconnect_deadline = 0
                 self.last_ping_time = time.time()
                 self.sio.emit('joined', {
                     'host_name': self.player_name,
@@ -199,12 +297,19 @@ class GameServer:
                 }, to=sid)
                 if self.on_client_reconnect:
                     self.on_client_reconnect()
-            elif self.client_sid is None:
-                # НОВЫЙ КЛИЕНТ
+            elif slot_free:
+                # НОВЫЙ КЛИЕНТ. Важно сбросить gave_up: раньше после
+                # ухода предыдущего гостя флаг оставался True, и игра
+                # мгновенно показывала «соединение потеряно» уже с новым
+                # подключившимся игроком.
                 self.client_sid = sid
-                self.client_name = data.get('name', 'Player 2')
+                self.client_name = name or 'Player 2'
                 self.client_color = data.get('color', [255, 70, 70])
                 self.connected = True
+                self.waiting_reconnect = False
+                self.gave_up = False
+                self.disconnected_since = 0
+                self.reconnect_deadline = 0
                 self.last_ping_time = time.time()
                 self.sio.emit('joined', {
                     'host_name': self.player_name,
@@ -227,7 +332,7 @@ class GameServer:
         @self.sio.on('input')
         def on_input(sid, data):
             if sid == self.client_sid and self.connected:
-                self.client_input = data
+                self.client_input = data if isinstance(data, dict) else {}
                 self.last_ping_time = time.time()
 
         @self.sio.on('client_ping')
@@ -244,7 +349,11 @@ class GameServer:
             """Клиент решил сам отключиться"""
             if sid == self.client_sid:
                 self._on_disconnect()
+                # Слот освобождается сразу, а не после окна переподключения
                 self.gave_up = True
+                self.waiting_reconnect = False
+                self.disconnected_since = 0
+                self.reconnect_deadline = 0
                 if self.on_gave_up:
                     self.on_gave_up()
 
@@ -261,27 +370,76 @@ class GameServer:
             self.on_client_disconnect()
 
     def start(self, port=GAME_PORT):
+        """Запустить сервер. Возвращает True при успехе.
+
+        Раньше make_server создавался в фоновом потоке: если порт был
+        занят, поток умирал, но broadcaster продолжал рекламировать
+        мёртвый сервер в обнаружении, а лобби — ждать вечно.
+        Теперь bind происходит синхронно здесь, реклама — только после
+        успешного bind, а ошибка доступна в ``start_error``.
+        """
+        if (self.running and self._thread is not None
+                and self._thread.is_alive()):
+            return True
+
+        self.start_error = None
+        try:
+            from werkzeug.serving import WSGIRequestHandler, make_server
+
+            class _QuietHandler(WSGIRequestHandler):
+                """Без access-log'а в консоль на каждый polling-запрос.
+
+                Werkzeug пишет через log(), а не log_message()."""
+
+                def log(self, type, message, *args):
+                    pass
+
+                def log_message(self, format, *args):
+                    pass
+
+            try:
+                self._server = make_server(
+                    '0.0.0.0', port, self.app, threaded=True,
+                    request_handler=_QuietHandler,
+                )
+            except SystemExit:
+                # werkzeug.serving.make_server САМ вызывает sys.exit(1)
+                # при EADDRINUSE ("Port ... is in use"). В фоновом потоке
+                # это лишь убивало поток (старое поведение), а в главном
+                # убьёт всю игру — перехватываем и превращаем в ошибку bind.
+                raise OSError(
+                    f"Address already in use: port {port}")
+        except OSError as e:
+            self.start_error = e
+            self.running = False
+            self._server = None
+            print(f"[botyarapong] Failed to start game server "
+                  f"on port {port}: {e}", file=sys.stderr)
+            return False
+
         self.running = True
-        self.broadcaster.start()
 
         def run_server():
             try:
-                from werkzeug.serving import make_server
-                self._server = make_server(
-                    '0.0.0.0', port, self.app, threaded=True
-                )
                 self._server.serve_forever()
             except Exception as e:
-                print(f"Server error: {e}")
+                print(f"[botyarapong] Game server error: {e}",
+                      file=sys.stderr)
 
         self._thread = threading.Thread(target=run_server, daemon=True)
         self._thread.start()
 
         # Мониторинг соединения
-        self._monitor_thread = threading.Thread(
-            target=self._monitor_loop, daemon=True
-        )
-        self._monitor_thread.start()
+        if (self._monitor_thread is None
+                or not self._monitor_thread.is_alive()):
+            self._monitor_thread = threading.Thread(
+                target=self._monitor_loop, daemon=True
+            )
+            self._monitor_thread.start()
+
+        # Рекламируем сервер только теперь, когда он реально слушает порт
+        self.broadcaster.start()
+        return True
 
     def _monitor_loop(self):
         """Проверка живости соединения"""
@@ -332,15 +490,23 @@ class GameServer:
         self.gave_up = True
         self.connected = False
         self.client_sid = None
+        self.disconnected_since = 0
+        self.reconnect_deadline = 0
 
     def stop(self):
         self.running = False
         self.broadcaster.stop()
-        try:
-            if hasattr(self, '_server'):
-                self._server.shutdown()
-        except Exception:
-            pass
+        server = self._server
+        self._server = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
 
     def get_client_input(self):
         if not self.connected:
@@ -425,6 +591,7 @@ class GameClient:
             self.session_id = data.get('session_id', '')
             self.connected = True
             self.waiting_reconnect = False
+            self.gave_up = False
             self.disconnected_since = 0
             self.last_pong_time = time.time()
 
@@ -448,7 +615,13 @@ class GameClient:
 
         @self.sio.on('rejected')
         def on_rejected(data):
-            reason = data.get('reason', 'Rejected')
+            # Во время переподключения отказ временного характера:
+            # сервер мог ещё не заметить разрыв. Не сдаёмся окончательно,
+            # цикл переподключения продолжит попытки до дедлайна.
+            if self.waiting_reconnect or self._reconnecting:
+                return
+            reason = data.get('reason', 'Rejected') \
+                if isinstance(data, dict) else 'Rejected'
             self.gave_up = True
             self.connected = False
             if self.on_rejected_callback:
@@ -493,8 +666,12 @@ class GameClient:
                         f'http://{self.server_ip}:{self.server_port}',
                         wait_timeout=3,
                     )
-                    # Успех — коннект → connect() эвент сработает
-                    time.sleep(1.0)
+                    # Успех — коннект → connect() эвент сработает, ждём
+                    # 'joined' короткими poll'ами (не рвём медленный join)
+                    for _ in range(20):
+                        if self.connected:
+                            break
+                        time.sleep(0.1)
                     if self.connected:
                         break
                 except Exception:
@@ -558,9 +735,19 @@ class GameClient:
             if self.connected:
                 self._start_ping_loop()
                 return True
+            # Неудача: не оставляем полуоткрытый сокет и не занимаем
+            # слот на сервере «призраком» без пинг-цикла.
+            try:
+                self.sio.disconnect()
+            except Exception:
+                pass
             return False
         except Exception as e:
-            print(f"Connection failed: {e}")
+            print(f"Connection failed: {e}", file=sys.stderr)
+            try:
+                self.sio.disconnect()
+            except Exception:
+                pass
             return False
 
     def send_input(self, input_data):

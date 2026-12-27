@@ -1,10 +1,9 @@
 # menu.py — Меню, настройки, выбор цвета, настройка матча
 import pygame
-import sys
 import threading
 
 from settings import (
-    settings, COLOR_WHITE, COLOR_BLACK, COLOR_GRAY, COLOR_GREEN,
+    settings, COLOR_WHITE, COLOR_BLACK, COLOR_GREEN,
     COLOR_PALETTE,
     STATE_MAIN_MENU, STATE_SETTINGS, STATE_COLOR_SELECT,
     STATE_MODE_SELECT, STATE_GAME_SETUP, STATE_BOT_DIFFICULTY,
@@ -323,6 +322,13 @@ class Menu:
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            # ESC в настройках/цветах сохраняет так же, как кнопка
+            # «Назад» (раньше изменения молча терялись).
+            if self.state == STATE_SETTINGS:
+                return self._save_settings()
+            if self.state == STATE_COLOR_SELECT:
+                self._save_colors()
+                return None
             self._go_back()
             return None
 
@@ -371,9 +377,10 @@ class Menu:
                     self._build_colors(sw, sh)
                     self.state = STATE_COLOR_SELECT
                 elif i == 3:
+                    # Не sys.exit() внутри обработчика: главный цикл
+                    # должен успеть сохранить настройки и всё закрыть.
                     self.cleanup()
-                    pygame.quit()
-                    sys.exit()
+                    return "exit"
         return None
 
     def _ev_settings(self, e):
@@ -391,36 +398,48 @@ class Menu:
         self.name_input.handle_event(e)
 
         if self.settings_back.handle_event(e):
-            old_res = settings.resolution
-            old_fs = settings.fullscreen
-            old_lang = settings.get("language", LANG_EN)
-
-            if self.res_dd.value:
-                settings.resolution = self.res_dd.value
-            settings.fullscreen = self.fs_toggle.state
-            settings.data["bg_effects"] = self.bg_toggle.state
-            settings.player_name = self.name_input.text.strip() or "Player"
-            new_lang = self.lang_dd.value or LANG_EN
-            settings.set("language", new_lang)
-            settings.save()
-
-            self.state = STATE_MAIN_MENU
-
-            if new_lang != old_lang:
-                self._rebuild_all()
-            if (settings.resolution != old_res or
-                    settings.fullscreen != old_fs):
-                return "apply_settings"
+            return self._save_settings()
         return None
+
+    def _save_settings(self):
+        """Сохранить настройки и вернуться в главное меню.
+
+        Единая точка для кнопки «Назад» и ESC (ESC раньше изменения терял).
+        Возвращает "apply_settings", если надо пересоздать экран.
+        """
+        old_res = settings.resolution
+        old_fs = settings.fullscreen
+        old_lang = settings.get("language", LANG_EN)
+
+        if self.res_dd.value:
+            settings.resolution = self.res_dd.value
+        settings.fullscreen = self.fs_toggle.state
+        settings.bg_effects = self.bg_toggle.state
+        settings.player_name = self.name_input.text.strip() or "Player"
+        new_lang = self.lang_dd.value or LANG_EN
+        settings.set("language", new_lang)
+        settings.save()
+
+        self.state = STATE_MAIN_MENU
+
+        if new_lang != old_lang:
+            self._rebuild_all()
+        if (settings.resolution != old_res or
+                settings.fullscreen != old_fs):
+            return "apply_settings"
+        return None
+
+    def _save_colors(self):
+        settings.p1_color = self.p1_picker.selected_color
+        settings.p2_color = self.p2_picker.selected_color
+        settings.save()
+        self.state = STATE_MAIN_MENU
 
     def _ev_colors(self, e):
         self.p1_picker.handle_event(e)
         self.p2_picker.handle_event(e)
         if self.colors_back.handle_event(e):
-            settings.p1_color = self.p1_picker.selected_color
-            settings.p2_color = self.p2_picker.selected_color
-            settings.save()
-            self.state = STATE_MAIN_MENU
+            self._save_colors()
         return None
 
     def _ev_mode(self, e):
@@ -551,11 +570,21 @@ class Menu:
 
     def _create_server(self):
         self._stop_discovery()
-        self.server = GameServer(settings.player_name, settings.p1_color)
-        self.server.on_client_connect = self._on_client_join
-        self.server.on_client_disconnect = self._on_client_leave
-        self.server.on_client_ready = self._on_client_ready
-        self.server.start()
+        server = GameServer(settings.player_name, settings.p1_color)
+        server.on_client_connect = self._on_client_join
+        server.on_client_disconnect = self._on_client_leave
+        server.on_client_reconnect = self._on_client_reconnect
+        server.on_client_ready = self._on_client_ready
+        if not server.start():
+            # Порт занят и т.п.: не висим в лобби в ожидании несуществующего
+            # сервера (и не рекламируем его в обнаружении).
+            self.server = None
+            self.status_key = "network.host_failed"
+            self.status_args = {}
+            self.lobby_ready = False
+            self.state = STATE_NETWORK_LOBBY
+            return
+        self.server = server
         self.status_key = "network.waiting"
         self.status_args = {}
         self.lobby_ready = False
@@ -567,22 +596,32 @@ class Menu:
 
     def _connect(self, ip):
         self._stop_discovery()
-        self.client = GameClient(settings.player_name, settings.p2_color)
+        client = GameClient(settings.player_name, settings.p2_color)
+        self.client = client
         self.status_key = "network.connecting"
         self.status_args = {"ip": ip}
         self.lobby_ready = False
+        # Колбэк сигнала game_start назначаем ДО подключения, чтобы
+        # не пропустить старт, если хост нажмёт его в момент коннекта.
+        client.on_start_callback = self._on_network_start
 
         def worker():
-            if self.client and self.client.connect_to(ip):
+            # Игнорируем результат, если за это время лобби покинули
+            # или начали новое подключение (self.client уже другой).
+            if self.client is not client:
+                return
+            if client.connect_to(ip):
+                if self.client is not client:
+                    client.disconnect()
+                    return
                 self.status_key = "network.connected"
-                self.status_args = {"name": self.client.host_name}
+                self.status_args = {"name": client.host_name}
                 self.lobby_ready = True
-                # Клиент: ждём сигнала game_start от хоста
-                self.client.on_start_callback = self._on_network_start
-                self.client.send_ready()
+                client.send_ready()
             else:
-                self.status_key = "network.failed"
-                self.status_args = {}
+                if self.client is client:
+                    self.status_key = "network.failed"
+                    self.status_args = {}
 
         self.state = STATE_NETWORK_LOBBY
 
@@ -598,7 +637,9 @@ class Menu:
             self.server.stop()
             self.server = None
         if self.client:
-            self.client.disconnect()
+            # force_disconnect: уведомляет сервер, и слот игрока
+            # освобождается сразу, а не после 15-секундного окна.
+            self.client.force_disconnect()
             self.client = None
         self.lobby_ready = False
         self.status_key = ""
@@ -618,6 +659,18 @@ class Menu:
         self.status_key = "network.player_disconnected"
         self.status_args = {}
         self.lobby_ready = False
+
+    def _on_client_reconnect(self):
+        """Гость вернулся в лобби после обрыва — СНОВА можем стартовать.
+
+        Раньше этот колбэк в меню вообще не назначался: после одного
+        разрыва в лобби кнопка Start оставалась недоступна навсегда,
+        хотя игрок вернулся.
+        """
+        name = self.server.client_name if self.server else ""
+        self.status_key = "network.joined"
+        self.status_args = {"name": name}
+        self.lobby_ready = True
 
     # =================================================================
     #  UPDATE
@@ -649,6 +702,13 @@ class Menu:
             self.setup_start.update(mp, dt)
             self.setup_back.update(mp, dt)
         elif s == STATE_NETWORK_MENU:
+            if (self._discovery_active
+                    and self.discovery.last_error is not None
+                    and not self.discovery.running):
+                # Слушатель умер (порт занят): не показываем вечный поиск
+                self._discovery_active = False
+                self.status_key = "network.discovery_failed"
+                self.status_args = {}
             self.net_create.update(mp, dt)
             self.net_find.update(mp, dt)
             self.net_back.update(mp, dt)
@@ -841,6 +901,12 @@ class Menu:
                 draw_text(self.screen, ip, r.right - 14, r.centery,
                           font_size=18, color=(140, 140, 152),
                           anchor="midright", weight="regular")
+        elif self.status_key == "network.discovery_failed":
+            s = render_text(t("network.discovery_failed"), 21,
+                            (255, 120, 120), "regular")
+            self.screen.blit(
+                s, s.get_rect(center=(sw // 2, self._servers_top + 20))
+            )
         elif self._discovery_active:
             s = render_text(t("network.searching"), 21,
                             (130, 130, 142), "regular")

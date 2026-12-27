@@ -2,7 +2,7 @@
 import pygame
 import math
 import random
-from settings import COLOR_WHITE, COLOR_DARK_GRAY
+from settings import COLOR_WHITE
 
 
 class Particle:

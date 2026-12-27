@@ -1,4 +1,6 @@
 # powerups.py — Все 28 улучшений + спавн + таймеры
+import copy
+
 import pygame
 import math
 import random
@@ -6,7 +8,8 @@ from settings import (
     POWERUP_SIZE_REL, POWERUP_ATTRACT_RADIUS_REL, POWERUP_ATTRACT_SPEED_REL,
     POWERUP_SPAWN_MIN, POWERUP_SPAWN_MAX, POWERUP_NO_SPAWN_TIME,
     MAX_POWERUPS_ON_FIELD, POWERUP_CATEGORIES, POWERUP_DURATIONS,
-    POWERUP_COLORS, POWERUP_NAMES, COLOR_WHITE
+    POWERUP_COLORS, POWERUP_NAMES, COLOR_WHITE,
+    BALL_MAX_SPEED_REL,
 )
 
 
@@ -211,18 +214,22 @@ class PowerUpManager:
                 self._spawn_random()
             self.spawn_timer = random.uniform(POWERUP_SPAWN_MIN, POWERUP_SPAWN_MAX)
 
-        # Обновление улучшений
+        # Обновление улучшений — КАЖДОЕ активируется ровно один раз.
+        # (Раньше result-ветка и collected-ветка срабатывали обе:
+        #  fireball ускорял мяч в 1.5² раза, multifruit спавнил 5 мячей
+        #  вместо 3, snail замедлял в 0.3² и т.д.)
         for powerup in self.powerups[:]:
             result = powerup.update(dt, balls)
-            if result is not None and isinstance(result, type(balls[0])) if balls else False:
+            activated = False
+            if result is not None:
                 # Мяч подобрал улучшение
-                ball = result
-                player_id = ball.last_hit_by if ball.last_hit_by != 0 else 1
+                player_id = result.last_hit_by if result.last_hit_by != 0 else 1
                 self._activate(powerup, player_id, paddles, balls, particles)
+                activated = True
 
-            # Альтернативная проверка подбора (если update вернул мяч через collected)
-            if powerup.collected and not powerup.active:
-                # Найти мяч, который подобрал
+            # Запасная проверка подбора — только если основная ветка
+            # улучшение в этом кадре не активировала.
+            if not activated and powerup.collected and not powerup.active:
                 for ball in balls:
                     if not ball.active:
                         continue
@@ -293,10 +300,15 @@ class PowerUpManager:
             player.laser_timer = duration
 
         elif ptype == "power_ram":
-            # Мощный удар — ускоряем мяч в 2 раза
-            if main_ball and main_ball.last_hit_by == player_id:
+            # Мощный удар — ускоряем мяч в 2 раза (с потолком скорости).
+            # Раньше бездействовал, если мяч подобрали до первого удара
+            # (last_hit_by == 0 не совпадал с player_id).
+            if main_ball:
                 main_ball.vel_x *= 2.0
                 main_ball.vel_y *= 1.5
+                speed = main_ball.get_speed()
+                if speed > BALL_MAX_SPEED_REL > 0:
+                    main_ball.set_speed(BALL_MAX_SPEED_REL)
                 if particles:
                     cx, cy = main_ball.get_center()
                     particles.emit(cx, cy, (255, 150, 0), count=20, speed=200)
@@ -342,7 +354,11 @@ class PowerUpManager:
                 main_ball.ghost_uses = 1
 
         elif ptype == "bomb":
-            # Визуальная бомба — обрабатывается в game.py через возврат
+            # Взводим мяч: при следующем ударе о ракетку game.py
+            # (_on_paddle_hit -> _trigger_bomb) покажет вспышку.
+            # Раньше флаг _is_bomb никто не выставлял — бомба была мертва.
+            if main_ball:
+                main_ball._is_bomb = True
             if main_ball and particles:
                 cx, cy = main_ball.get_center()
                 particles.emit(cx, cy, (255, 200, 0), count=40, speed=300,
@@ -498,6 +514,14 @@ class PowerUpManager:
                         ball.vel_x += dx * force * dt
                         ball.vel_y += dy * force * dt
 
+        # Кулдаун порталов у мячей (иначе мяч, телепортированный
+        # blue -> orange, в тот же/следующий кадр телепортируется назад
+        # и навсегда застревает в синем портале).
+        for ball in balls:
+            cooldown = getattr(ball, '_portal_cooldown', 0.0)
+            if cooldown > 0:
+                ball._portal_cooldown = max(0.0, cooldown - dt)
+
         # Порталы
         if self.portals:
             self.portals['timer'] -= dt
@@ -507,18 +531,23 @@ class PowerUpManager:
                 for ball in balls:
                     if not ball.active:
                         continue
+                    if getattr(ball, '_portal_cooldown', 0.0) > 0:
+                        continue
                     # Проверка попадания в синий портал
                     dx_b = ball.rel_x - self.portals['blue']['x']
                     dy_b = ball.rel_y - self.portals['blue']['y']
                     if math.sqrt(dx_b ** 2 + dy_b ** 2) < 0.03:
                         ball.rel_x = self.portals['orange']['x']
                         ball.rel_y = self.portals['orange']['y']
-                    # Проверка оранжевого
-                    dx_o = ball.rel_x - self.portals['orange']['x']
-                    dy_o = ball.rel_y - self.portals['orange']['y']
-                    if math.sqrt(dx_o ** 2 + dy_o ** 2) < 0.03:
-                        ball.rel_x = self.portals['blue']['x']
-                        ball.rel_y = self.portals['blue']['y']
+                        ball._portal_cooldown = 1.0
+                    else:
+                        # Проверка оранжевого (elif — один телепорт за кадр)
+                        dx_o = ball.rel_x - self.portals['orange']['x']
+                        dy_o = ball.rel_y - self.portals['orange']['y']
+                        if math.sqrt(dx_o ** 2 + dy_o ** 2) < 0.03:
+                            ball.rel_x = self.portals['blue']['x']
+                            ball.rel_y = self.portals['blue']['y']
+                            ball._portal_cooldown = 1.0
 
         # Землетрясение
         if self.earthquake_timer > 0:
@@ -550,13 +579,18 @@ class PowerUpManager:
                 int(block['rw'] * fw), int(block['rh'] * fh)
             )
 
-        # Chaos — случайное изменение перед ракеткой
+        # Chaos — случайное изменение перед ракеткой.
+        # Сохраняем модуль скорости, иначе случайное блуждание vel_y
+        # со временем разгоняет мяч без предела.
         for ball in balls:
             if ball.chaos and ball.active:
                 # Перед ракеткой (близко к краям)
                 if ball.rel_x < 0.15 or ball.rel_x > 0.85:
                     if random.random() < dt * 2:  # ~2 раза в секунду
+                        speed = ball.get_speed()
                         ball.vel_y += random.uniform(-0.3, 0.3)
+                        if speed > 0:
+                            ball.set_speed(speed)
 
     def draw(self, surface):
         """Отрисовка улучшений и эффектов поля"""
@@ -721,3 +755,82 @@ class PowerUpManager:
             for b in self.blocks
         ]
         return data
+
+    def apply_serialized(self, data):
+        """Применить состояние улучшений от хоста (клиент в сети).
+
+        Раньше клиент вообще не применял это состояние: в сетевых
+        powerup-матчах гость не видел сами улучшения, порталы, блоки,
+        чёрную дыру и плиты ускорения, хотя физика хоста на них работала.
+        """
+        if not isinstance(data, dict):
+            return
+
+        fx, fy, fw, fh = self.field_rect
+
+        # --- Улучшения на поле: переиспользуем совпавшие объекты,
+        # чтобы не сбрасывалась анимация появления каждый сетевой пакет.
+        incoming = data.get('powerups') or []
+        used = [False] * len(self.powerups)
+        synced = []
+        for pd in incoming:
+            if not isinstance(pd, dict) or not pd.get('active', True):
+                continue
+            ptype = pd.get('type', '')
+            rx = pd.get('rx', 0.5)
+            ry = pd.get('ry', 0.5)
+            match = None
+            for i, existing in enumerate(self.powerups):
+                if (not used[i] and existing.active
+                        and existing.type == ptype
+                        and abs(existing.rel_x - rx) < 0.05
+                        and abs(existing.rel_y - ry) < 0.05):
+                    match = existing
+                    used[i] = True
+                    break
+            if match is None:
+                match = PowerUp(ptype, rx, ry, self.field_rect)
+            else:
+                match.rel_x = rx
+                match.rel_y = ry
+                match.spawn_anim = 1.0
+                match.collected = bool(pd.get('collected', False))
+            synced.append(match)
+        self.powerups = synced
+
+        # --- Эффекты поля
+        black_hole = data.get('black_hole')
+        self.black_hole = copy.deepcopy(black_hole) \
+            if isinstance(black_hole, dict) else None
+
+        portals = data.get('portals')
+        self.portals = copy.deepcopy(portals) \
+            if isinstance(portals, dict) else None
+
+        plates = []
+        for plate in data.get('speed_plates') or []:
+            if isinstance(plate, dict):
+                plates.append({
+                    'rx': plate.get('rx', 0.5), 'ry': plate.get('ry', 0.5),
+                    'rw': plate.get('rw', 0.05), 'rh': plate.get('rh', 0.1),
+                    'timer': plate.get('timer', 0),
+                })
+        self.speed_plates = plates
+
+        blocks = []
+        for block in data.get('blocks') or []:
+            if not isinstance(block, dict):
+                continue
+            bx, by = block.get('rx', 0.5), block.get('ry', 0.5)
+            bw, bh = block.get('rw', 0.06), block.get('rh', 0.05)
+            blocks.append({
+                'rect': pygame.Rect(
+                    fx + int(bx * fw), fy + int(by * fh),
+                    int(bw * fw), int(bh * fh)),
+                'hp': block.get('hp', 1),
+                'rx': bx, 'ry': by, 'rw': bw, 'rh': bh,
+            })
+        self.blocks = blocks
+
+        self.earthquake_target = data.get('earthquake_target', 0) or 0
+        self.earthquake_timer = data.get('earthquake_timer', 0) or 0

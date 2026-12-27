@@ -6,7 +6,7 @@ from settings import (
     PADDLE_WIDTH_REL, PADDLE_HEIGHT_REL, PADDLE_OFFSET_REL,
     PADDLE_SPEED_REL, BALL_SIZE_REL, BALL_SPEED_REL,
     BALL_MAX_SPEED_REL, BALL_SPEED_INCREMENT,
-    COLOR_WHITE, COLOR_GRAY
+    COLOR_WHITE
 )
 
 
@@ -97,10 +97,12 @@ class Paddle:
         self.shield_tower = False
         self.shield_tower_timer = 0
         self.base_shield = False
+        self.base_shield_timer = 0
         self.base_shield_wall_active = False
         self.stunned = False
         self.stunned_timer = 0
         self.pushed_back = False
+        self.pushed_back_timer = 0
         self.push_offset = 0
         self.rel_height = self.base_rel_height
 
@@ -398,6 +400,11 @@ class Ball:
         self.gravity_affected = False
         self.gravity_timer = 0
 
+        # Служебные флаги (бомба / порталы / проход призрака сквозь ракетку)
+        self._is_bomb = False
+        self._portal_cooldown = 0.0
+        self._ghost_pass_id = 0
+
     def reset(self, direction=None):
         """Сброс мяча в центр"""
         self.rel_x = 0.5
@@ -416,15 +423,26 @@ class Ball:
     def clear_effects(self):
         """Сброс всех эффектов"""
         self.fireball = False
+        self.fireball_timer = 0
         self.chaos = False
+        self.chaos_timer = 0
         self.heavy = False
+        self.heavy_timer = 0
         self.stealth = False
+        self.stealth_timer = 0
         self.ghost = False
         self.ghost_uses = 0
         self.ice = False
+        self.ice_timer = 0
         self.homing = False
+        self.homing_timer = 0
         self.snail = False
+        self.snail_timer = 0
         self.gravity_affected = False
+        self.gravity_timer = 0
+        self._is_bomb = False
+        self._portal_cooldown = 0.0
+        self._ghost_pass_id = 0
         self.color = COLOR_WHITE
 
     def update_field(self, field_rect):
@@ -636,6 +654,8 @@ class Ball:
             'chaos': self.chaos,
             'snail': self.snail,
             'homing': self.homing,
+            'ghost_uses': self.ghost_uses,
+            'bomb': self._is_bomb,
         }
 
     def deserialize(self, data):
@@ -656,6 +676,9 @@ class Ball:
         self.chaos = data.get('chaos', False)
         self.snail = data.get('snail', False)
         self.homing = data.get('homing', False)
+        self.ghost_uses = data.get(
+            'ghost_uses', 1 if self.ghost else 0)
+        self._is_bomb = data.get('bomb', False)
 
 
 def check_paddle_ball_collision(paddle, ball, particles=None):
@@ -666,22 +689,31 @@ def check_paddle_ball_collision(paddle, ball, particles=None):
     paddle_rect = paddle.get_rect()
     ball_rect = ball.get_rect()
 
-    if not paddle_rect.colliderect(ball_rect):
+    overlapping = paddle_rect.colliderect(ball_rect)
+    if not overlapping and paddle.clone_active:
         # Проверяем двойника
-        if paddle.clone_active:
-            clone_rect = paddle.get_clone_rect()
-            if clone_rect and clone_rect.colliderect(ball_rect):
-                paddle_rect = clone_rect  # Используем клон для отскока
-            else:
-                return False
-        else:
-            return False
+        clone_rect = paddle.get_clone_rect()
+        if clone_rect and clone_rect.colliderect(ball_rect):
+            paddle_rect = clone_rect  # Используем клон для отскока
+            overlapping = True
 
-    # Ghost — проходит сквозь
+    if not overlapping:
+        # Мяч вышел из ракетки: завершаем «проход призрака», если он был
+        if getattr(ball, '_ghost_pass_id', 0) == paddle.player_id:
+            ball._ghost_pass_id = 0
+            if ball.ghost_uses <= 0:
+                ball.ghost = False
+        return False
+
+    # Ghost — проходит сквозь ракетку один раз. Раньше заряд тратился
+    # в первом кадре перекрытия и отключался, поэтому на следующем
+    # кадре мяч всё ещё был в ракетке и отскакивал как обычно —
+    # призрак работал только если мяч за кадр пролетал всю ракетку.
+    if getattr(ball, '_ghost_pass_id', 0) == paddle.player_id:
+        return False  # всё ещё насквозь в этой же ракетке
     if ball.ghost and ball.ghost_uses > 0 and ball.last_hit_by != paddle.player_id:
         ball.ghost_uses -= 1
-        if ball.ghost_uses <= 0:
-            ball.ghost = False
+        ball._ghost_pass_id = paddle.player_id
         return False
 
     # Рассчитываем угол отскока
