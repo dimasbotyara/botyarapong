@@ -9,6 +9,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Сетевые тесты не должны вешать job на часы при редком зависании
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
