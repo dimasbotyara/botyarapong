@@ -1,4 +1,5 @@
 # network.py — Socket.IO клиент/сервер с переподключением
+import struct
 import sys
 import threading
 import time
@@ -11,6 +12,11 @@ BROADCAST_PORT = 5556
 GAME_PORT = 5555
 DISCOVERY_INTERVAL = 1.0
 
+# Unicast-зондирование (работает и через виртуальные LAN типа
+# Radmin VPN / ZeroTier, где broadcast может не ходить).
+PROBE_INTERVAL = 2.0
+PROBE_PACKET = b"PONG_DISCOVER_PROBE:botyarapong"
+
 # Таймауты
 PING_INTERVAL = 3.0           # Пинг каждые 3 сек
 PING_TIMEOUT = 5.0            # Если нет пинга 5 сек — считаем разрыв
@@ -18,46 +24,232 @@ RECONNECT_WINDOW = 15.0       # Окно переподключения (сек)
 RECONNECT_ATTEMPT_INTERVAL = 2.0  # Клиент пробует каждые 2 сек
 
 
-def directed_broadcast_targets():
-    """Адреса broadcast-рассылки: глобальный + направленные по каждому
-    локальному IPv4-интерфейсу (например 192.168.1.255).
+def broadcast_address(ip, netmask=None):
+    """Directed broadcast-адрес для интерфейса.
 
-    Один лишь 255.255.255.255 система может отправить не через ту сетевую
-    карту (VPN, виртуальные адаптеры, несколько интерфейсов) — тогда
-    обнаружение молча не работает. Направленный broadcast ОС маршрутизирует
-    через соответствующий интерфейс.
+    С настоящей маской: 10.147.20.5/255.255.0.0 -> 10.147.255.255.
+    Без маски считаем подсеть /24: 192.168.1.50 -> 192.168.1.255.
     """
-    targets = {"<broadcast>"}
-    ips = set()
+    try:
+        ip_parts = [int(p) for p in str(ip).split(".")]
+        if len(ip_parts) != 4:
+            return None
+        if netmask:
+            mask_parts = [int(p) for p in str(netmask).split(".")]
+            if len(mask_parts) != 4:
+                return None
+            return ".".join(
+                str(ip_parts[i] | (~mask_parts[i] & 0xFF))
+                for i in range(4))
+        return ".".join(str(p) for p in ip_parts[:3]) + ".255"
+    except (TypeError, ValueError):
+        return None
+
+
+def _interfaces_fallback():
+    """Запасной вариант без платформенных API: IP имени хоста +
+    основной исходящий IP (UDP-"connect" без отправки пакетов)."""
+    ips = []
     try:
         infos = socket.getaddrinfo(
-            socket.gethostname(), None, socket.AF_INET
-        )
+            socket.gethostname(), None, socket.AF_INET)
         for info in infos:
             if info and info[4]:
-                ips.add(str(info[4][0]))
+                ips.append(str(info[4][0]))
     except OSError:
         pass
     try:
-        # Имя хоста часто разрешается только в loopback. Основной LAN-IP
-        # узнаём через UDP-"connect" (пакеты не шлются, только выбор
-        # исходящего интерфейса по таблице маршрутизации).
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             probe.connect(("8.8.8.8", 80))
-            ips.add(str(probe.getsockname()[0]))
+            ips.append(str(probe.getsockname()[0]))
         except OSError:
             pass
         finally:
             probe.close()
     except OSError:
         pass
+    return [(ip, None) for ip in ips]
 
-    for ip in ips:
-        parts = ip.split(".")
-        if len(parts) != 4 or parts[0] == "127":
+
+def _interfaces_windows():
+    """Все IPv4-интерфейсы (включая Radmin/ZeroTier/Hamachi-адаптеры)
+    через WSAIoctl(SIO_GET_INTERFACE_LIST). Плоский буфер структур
+    INTERFACE_INFO (52 байта: flags, address, broadcast, netmask) —
+    без указателей, парсинг безопасен. Любая проблема -> []."""
+    import ctypes
+
+    ws2 = ctypes.windll.ws2_32
+    iface_size = 52
+    buf = ctypes.create_string_buffer(iface_size * 64)
+    bytes_out = ctypes.c_ulong(0)
+    ws2.WSAIoctl.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+        ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    ws2.WSAIoctl.restype = ctypes.c_int
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        result = ws2.WSAIoctl(
+            ctypes.c_void_p(sock.fileno()), 0x4004747F, None, 0,
+            buf, len(buf), ctypes.byref(bytes_out), None, None)
+        if result != 0:
+            return []
+        raw = buf.raw[:bytes_out.value]
+        interfaces = []
+        for off in range(0, len(raw) - iface_size + 1, iface_size):
+            family = struct.unpack_from("<H", raw, off + 4)[0]
+            if family != socket.AF_INET:
+                continue
+            ip = socket.inet_ntoa(raw[off + 8:off + 12])
+            mask = socket.inet_ntoa(raw[off + 40:off + 44])
+            interfaces.append((ip, mask))
+        return interfaces
+    finally:
+        sock.close()
+
+
+_LIBC_HANDLE = None
+_LIBC_TRIED = False
+
+
+def _load_libc():
+    """ctypes.util.find_library запускает внешние процессы (ldconfig/gcc)
+    и потому дорог: грузим libc один раз на процесс и кэшируем хэндл.
+    Без кэша каждое перечисление интерфейсов стоило сотни миллисекунд
+    и более под нагрузкой (coverage, медленный раннер)."""
+    global _LIBC_HANDLE, _LIBC_TRIED
+    if not _LIBC_TRIED:
+        _LIBC_TRIED = True
+        try:
+            import ctypes
+            import ctypes.util
+            libname = ctypes.util.find_library("c") or "libc.so.6"
+            _LIBC_HANDLE = ctypes.CDLL(libname, use_errno=True)
+        except Exception:
+            _LIBC_HANDLE = None
+    return _LIBC_HANDLE
+
+
+def _interfaces_posix():
+    """Все IPv4-интерфейсы через libc getifaddrs (Linux/macOS/BSD).
+    Смещение полей ifaddrs одинаково на этих платформах:
+    ifa_next=0, ifa_flags=16, ifa_addr=24, ifa_netmask=32."""
+    import ctypes
+
+    libc = _load_libc()
+    if libc is None:
+        return []
+    head = ctypes.c_void_p()
+
+    def _ptr_at(base, offset):
+        target = ctypes.cast(base + offset,
+                             ctypes.POINTER(ctypes.c_void_p))
+        return target[0]
+
+    def _ipv4_at(sockaddr_ptr):
+        if not sockaddr_ptr:
+            return None
+        family = ctypes.string_at(sockaddr_ptr, 2)
+        if struct.unpack("<H", family)[0] != socket.AF_INET:
+            return None
+        return socket.inet_ntoa(ctypes.string_at(sockaddr_ptr + 4, 4))
+
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        return []
+    interfaces = []
+    try:
+        ptr = head.value
+        for _ in range(64):
+            if not ptr:
+                break
+            ip = _ipv4_at(_ptr_at(ptr, 24))
+            if ip:
+                interfaces.append((ip, _ipv4_at(_ptr_at(ptr, 32))))
+            ptr = _ptr_at(ptr, 0)
+    finally:
+        libc.freeifaddrs(head)
+    return interfaces
+
+
+def local_ipv4_interfaces():
+    """Список (ip, netmask|None) всех локальных IPv4-интерфейсов,
+    включая виртуальные адаптеры VPN (Radmin VPN, ZeroTier, Hamachi).
+
+    Обычный getaddrinfo(hostname) на Windows видит только физический
+    интерфейс — из-за этого поиск не уходил в виртуальную сеть.
+    """
+    candidates = []
+    if sys.platform.startswith("win"):
+        candidates = (_interfaces_windows,)
+    elif sys.platform.startswith(("linux", "darwin")) or \
+            sys.platform.startswith("freebsd"):
+        candidates = (_interfaces_posix,)
+    for fn in candidates:
+        try:
+            result = fn()
+        except Exception:
+            result = []
+        if result:
+            break
+    else:
+        result = []
+    if not result:
+        result = _interfaces_fallback()
+
+    seen = set()
+    interfaces = []
+    for ip, mask in result:
+        if ip and ip not in seen:
+            seen.add(ip)
+            interfaces.append((ip, mask))
+    return interfaces
+
+
+def directed_broadcast_targets():
+    """Адреса broadcast-рассылки: глобальный + направленные по каждому
+    локальному интерфейсу с его настоящей маской (например
+    10.147.255.255 для ZeroTier-подсети /16, 192.168.1.255 для LAN).
+
+    Один лишь 255.255.255.255 система может отправить не через ту сетевую
+    карту (VPN, виртуальные адаптеры, несколько интерфейсов) — тогда
+    обнаружение молча не работает. Направленный broadcast ОС маршрутизирует
+    через соответствующий интерфейс, включая виртуальный.
+    """
+    targets = {"<broadcast>"}
+    for ip, mask in local_ipv4_interfaces():
+        if ip.startswith("127."):
             continue
-        targets.add(".".join(parts[:3] + ["255"]))
+        addr = broadcast_address(ip, mask)
+        if addr:
+            targets.add(addr)
+    return targets
+
+
+def _probe_targets(interfaces):
+    """Куда слать unicast-зонды обнаружения: directed broadcast каждой
+    подсети + каждый адрес из «своей» /24 каждого интерфейса.
+
+    Именно unicast доходит через Radmin VPN / ZeroTier, даже когда
+    broadcast туннель не пропускает. Для подсетей шире /24 хостов
+    добивает directed broadcast (если виртуальный LAN его форвардит),
+    а /24 сканируется целиком.
+    """
+    targets = set()
+    for ip, mask in interfaces:
+        addr = broadcast_address(ip, mask)
+        if addr:
+            targets.add(addr)
+        parts = str(ip).split(".")
+        if len(parts) != 4:
+            continue
+        prefix = ".".join(parts[:3])
+        for last in range(1, 255):
+            candidate = f"{prefix}.{last}"
+            if candidate != ip:
+                targets.add(candidate)
     return targets
 
 
@@ -68,26 +260,57 @@ class ServerDiscovery:
         self.servers = {}
         self.running = False
         self._thread = None
+        self._probe_thread = None
         self.last_error = None
         self._lock = threading.Lock()
         self._sock = None
+        self._stop_event = threading.Event()
+        self._bound_event = threading.Event()
 
     def start_listening(self):
         """Запустить слушатель. Идемпотентно: второй запуск — no-op."""
         if self._thread is not None and self._thread.is_alive():
             return True
         self.last_error = None
+        self._stop_event.clear()
+        self._bound_event.clear()
         self.running = True
         self._thread = threading.Thread(target=self._listen_loop, daemon=True)
         self._thread.start()
+        self._probe_thread = threading.Thread(
+            target=self._probe_loop, daemon=True)
+        self._probe_thread.start()
         return True
 
     def stop(self):
         self.running = False
-        thread = self._thread
-        if (thread is not None and thread.is_alive()
-                and thread is not threading.current_thread()):
-            thread.join(timeout=2.0)
+        self._stop_event.set()
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        current = threading.current_thread()
+        for thread in (self._thread, self._probe_thread):
+            if (thread is not None and thread.is_alive()
+                    and thread is not current):
+                thread.join(timeout=2.0)
+
+    def _probe_loop(self):
+        """Unicast-зондирование в ОТДЕЛЬНОМ потоке, но с того же сокета,
+        что и слушатель (ответы приходят именно на него — порт 5556).
+
+        Раньше зонды слались прямо из цикла прослушивания: перечисление
+        интерфейсов + рассылка по сотням адресов держали поток дольше
+        окна join() в stop(), и поток не завершался после остановки.
+        """
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if (sock is not None and self.running
+                    and self._bound_event.is_set()):
+                self._send_probes(sock)
+            self._stop_event.wait(PROBE_INTERVAL)
 
     def _listen_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -101,9 +324,12 @@ class ServerDiscovery:
                 # вечно показывало «Поиск...». Теперь ошибка видна снаружи.
                 self.last_error = e
                 return
-            sock.settimeout(0.5)
+            self._bound_event.set()
+            # Короткий таймаут: поток гарантированно замечает остановку,
+            # даже если close() сокета из другого потока не разбудил recvfrom.
+            sock.settimeout(0.25)
 
-            while self.running:
+            while not self._stop_event.is_set():
                 try:
                     data, addr = sock.recvfrom(1024)
                     msg = data.decode('utf-8', errors='ignore')
@@ -121,7 +347,8 @@ class ServerDiscovery:
                 except socket.timeout:
                     pass
                 except OSError as e:
-                    self.last_error = e
+                    if not self._stop_event.is_set():
+                        self.last_error = e
                     break
                 except Exception:
                     pass
@@ -134,9 +361,25 @@ class ServerDiscovery:
                     }
         finally:
             self.running = False
+            self._stop_event.set()
+            self._bound_event.clear()
             self._sock = None
             try:
                 sock.close()
+            except Exception:
+                pass
+
+    def _send_probes(self, sock):
+        """Разослать зонды обнаружения по подсетям всех локальных
+        интерфейсов (физических и виртуальных VPN-адаптеров).
+        Хосты отвечают unicast'ом PONG_SERVER прямо на этот сокет."""
+        try:
+            targets = _probe_targets(local_ipv4_interfaces())
+        except Exception:
+            return
+        for target in targets:
+            try:
+                sock.sendto(PROBE_PACKET, (target, BROADCAST_PORT))
             except Exception:
                 pass
 
@@ -146,13 +389,29 @@ class ServerDiscovery:
 
 
 class ServerBroadcaster:
-    """Броадкаст наличия сервера"""
+    """Реклама сервера: периодические broadcast-объявления +
+    ответы на unicast-зонды обнаружения.
+
+    Unicast-ответы — ключевой путь для виртуальных LAN (Radmin VPN,
+    ZeroTier и т.п.): туннель может не пропускать broadcast, но
+    адресный UDP до конкретного пира проходит всегда.
+    """
 
     def __init__(self, server_name, session_id=""):
         self.server_name = server_name
         self.session_id = session_id
         self.running = False
         self._thread = None
+        self._respond_thread = None
+        self.respond_error = None
+        self._message = self._make_message()
+
+    def _make_message(self):
+        # ':' в имени игрока ломает разбор «имя:сессия» на другой стороне.
+        name = (str(self.server_name).replace(':', '-')
+                .replace('\r', ' ').replace('\n', ' ').strip()) or "Player"
+        session = str(self.session_id).replace(':', '-')
+        return f"PONG_SERVER:{name}:{session}".encode('utf-8')
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
@@ -160,32 +419,74 @@ class ServerBroadcaster:
         self.running = True
         self._thread = threading.Thread(target=self._broadcast_loop, daemon=True)
         self._thread.start()
+        self._respond_thread = threading.Thread(
+            target=self._respond_loop, daemon=True)
+        self._respond_thread.start()
 
     def stop(self):
         self.running = False
-        thread = self._thread
-        if (thread is not None and thread.is_alive()
-                and thread is not threading.current_thread()):
-            thread.join(timeout=2.0)
+        for thread in (self._thread, self._respond_thread):
+            if (thread is not None and thread.is_alive()
+                    and thread is not threading.current_thread()):
+                thread.join(timeout=2.0)
 
     def _broadcast_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-        # ':' в имени игрока ломает разбор «имя:сессия» на другой стороне.
-        name = (str(self.server_name).replace(':', '-')
-                .replace('\r', ' ').replace('\n', ' ').strip()) or "Player"
-        session = str(self.session_id).replace(':', '-')
-        msg = f"PONG_SERVER:{name}:{session}".encode('utf-8')
-
         try:
             while self.running:
                 for target in directed_broadcast_targets():
                     try:
-                        sock.sendto(msg, (target, BROADCAST_PORT))
+                        sock.sendto(self._message, (target, BROADCAST_PORT))
                     except Exception:
                         pass
                 time.sleep(DISCOVERY_INTERVAL)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _respond_loop(self):
+        """Слушает зонды PONG_DISCOVER_PROBE и отвечает unicast'ом
+        ровно тому, кто спрашивал (работает через VPN-туннели)."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                sock.bind(('', BROADCAST_PORT))
+            except OSError as e:
+                # Announcements продолжат работать и без ответчика:
+                # порт могли занять, например, искатель на том же ПК.
+                self.respond_error = e
+                return
+            sock.settimeout(0.5)
+            while self.running:
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError as e:
+                    self.respond_error = e
+                    break
+                if data.startswith(PROBE_PACKET):
+                    # Главный путь — unicast именно спрашивавшему
+                    # (работает через туннели Radmin/ZeroTier).
+                    try:
+                        sock.sendto(self._message, addr)
+                    except Exception:
+                        pass
+                    # Дополнительно — немедленное broadcast-объявление:
+                    # покрывает случай двух копий на одном ПК, где
+                    # unicast двум сокетам на одном порту не доставляется.
+                    for target in directed_broadcast_targets():
+                        try:
+                            sock.sendto(self._message,
+                                        (target, BROADCAST_PORT))
+                        except Exception:
+                            pass
         finally:
             try:
                 sock.close()
@@ -657,7 +958,7 @@ class GameClient:
                 try:
                     if self.sio.connected:
                         try:
-                            self.sio.disconnect()
+                            self._disconnect_sio()
                         except Exception:
                             pass
                         time.sleep(0.3)
@@ -710,7 +1011,7 @@ class GameClient:
                             time.time() - self.last_pong_time > PING_TIMEOUT):
                         # Похоже, сервер умер
                         try:
-                            self.sio.disconnect()
+                            self._disconnect_sio()
                         except Exception:
                             pass
                         self._on_disconnect()
@@ -738,14 +1039,14 @@ class GameClient:
             # Неудача: не оставляем полуоткрытый сокет и не занимаем
             # слот на сервере «призраком» без пинг-цикла.
             try:
-                self.sio.disconnect()
+                self._disconnect_sio()
             except Exception:
                 pass
             return False
         except Exception as e:
             print(f"Connection failed: {e}", file=sys.stderr)
             try:
-                self.sio.disconnect()
+                self._disconnect_sio()
             except Exception:
                 pass
             return False
@@ -776,16 +1077,37 @@ class GameClient:
         except Exception:
             pass
         try:
-            self.sio.disconnect()
+            self._disconnect_sio()
         except Exception:
             pass
+
+    def _disconnect_sio(self, timeout=3.0):
+        """Отключение сокета с ограниченной ожиданием.
+
+        engineio Client.disconnect() без таймаута ждёт завершения
+        потока чтения (read_loop_task.join()): при гонке connect/
+        disconnect поток чтения может не завершиться никогда, и
+        вызывающий поток (UI, тест) виснет навсегда. Событие
+        'disconnect' при этом срабатывает ДО join'а, поэтому просто
+        не ждём дольше timeout и не даём зависшему отключению
+        блокировать игру.
+        """
+        def _run():
+            try:
+                self.sio.disconnect()
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout)
 
     def disconnect(self):
         self.gave_up = True
         self.waiting_reconnect = False
         self.connected = False
         try:
-            self.sio.disconnect()
+            self._disconnect_sio()
         except Exception:
             pass
 
