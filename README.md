@@ -20,7 +20,7 @@
 - 🕹️ **Classic Pong gameplay** with modern feel
 - ⚡ **28 unique power-ups** across 3 categories
 - 🤖 **AI opponent** with 3 difficulty levels
-- 🌐 **Local network play** with auto-discovery via UDP broadcast
+- 🌐 **Local network play** with auto-discovery via UDP broadcast + unicast probing (works over virtual LANs like Radmin VPN / ZeroTier too)
 - 🔄 **Automatic reconnection** — up to 15 seconds to restore connection
 - 👥 **Local 2-player mode** on the same keyboard
 - 🎨 **Fully customizable player colors** with 16-color palette
@@ -169,7 +169,16 @@ Power-ups spawn every 5-15 seconds and **auto-attract to the ball**. When your b
 
 ### How It Works
 - **UDP broadcast** on port `5556` for server discovery
+- **Unicast discovery probes** on port `5556`: the joiner probes every
+  host in the subnets of *all* its network interfaces (physical LAN and
+  virtual adapters alike), and the host answers unicast. This makes
+  auto-discovery work over virtual LANs — **Radmin VPN, ZeroTier,
+  Hamachi**, etc. — where broadcast may not cross the tunnel. Both
+  players must be in the same virtual network.
 - **Socket.IO** on port `5555` for game communication
+- The host lobby shows all of the host's local addresses
+  ("Friend can connect by IP: ...") — use them with **Connect by IP**
+  as a fallback over any VPN.
 - Host is authoritative — physics runs on the host
 - Client sends inputs, receives game state
 - Colors are **combined**: host is P1 (their color), client is P2 (their color)
@@ -192,9 +201,12 @@ If the connection is lost:
 
 ### 🛠 Troubleshooting: discovery finds no servers
 
-Auto-discovery is LAN broadcast, so it only works when both players are on
-the same subnet (broadcasts do not cross routers). Discovery uses
-**UDP port 5556**, the game itself uses **TCP port 5555**.
+Auto-discovery uses broadcast plus unicast probing on the subnets of all
+local interfaces, so it works both on a physical LAN and inside a virtual
+LAN (**Radmin VPN, ZeroTier, Hamachi** — both players must join the same
+virtual network). Plain broadcast alone would not cross routers or VPN
+tunnels. Discovery uses **UDP port 5556**, the game itself uses
+**TCP port 5555**.
 
 - **Windows Firewall:** the first time the game hosts/is discovered, allow
   it through the firewall prompt (private network). If discovery still
@@ -204,9 +216,16 @@ the same subnet (broadcasts do not cross routers). Discovery uses
 - **"Port busy" messages:** if discovery or hosting reports that port
   5556/5555 is busy, another copy of the game (or another app) is using
   it — close it and try again.
-- **VPN / virtual adapters** (VMware, VirtualBox, VPN clients): the host
-  now broadcasts on every local IPv4 interface, but if players are on
-  different virtual/subnet setups, use Connect by IP instead.
+- **Virtual LAN (Radmin VPN / ZeroTier / Hamachi):** make sure both
+  players are members of the *same* virtual network. Discovery probes
+  unicast, so it should find the host even if the tunnel does not
+  forward broadcast. If it still does not appear, the host lobby lists
+  all its addresses ("Friend can connect by IP: ...") — the joiner can
+  use the virtual-adapter address (e.g. `26.x.x.x` for Radmin,
+  `10.x.x.x` for ZeroTier) with **Connect by IP**. If the firewall
+  profile of the virtual adapter is "Public", Windows may block the
+  inbound game connection — allow the game through the firewall or set
+  the adapter's network profile to Private.
 - AP/client isolation on some Wi-Fi routers blocks broadcast between
   devices — connect both players to the same network with isolation off,
   or use Connect by IP.

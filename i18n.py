@@ -231,6 +231,10 @@ STRINGS = {
         "en": "Discovery failed (port 5556 busy?)",
         "ru": "Не удалось запустить поиск (порт 5556 занят?)",
     },
+    "network.your_ip": {
+        "en": "Friend can connect by IP: {ip}",
+        "ru": "Друг может подключиться по IP: {ip}",
+    },
     "network.joined": {
         "en": "{name} joined!",
         "ru": "{name} подключился!",

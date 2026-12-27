@@ -1,4 +1,6 @@
 # menu.py — Меню, настройки, выбор цвета, настройка матча
+import time
+
 import pygame
 import threading
 
@@ -16,7 +18,9 @@ from ui import (
     FIELD_H, BTN_H, ROW_GAP, LABEL_BLOCK,
 )
 from effects import BackgroundEffect
-from network import ServerDiscovery, GameServer, GameClient
+from network import (
+    ServerDiscovery, GameServer, GameClient, local_ipv4_interfaces,
+)
 from i18n import t, LANG_EN, LANG_RU
 
 
@@ -44,6 +48,8 @@ class Menu:
         self.status_args = {}
         self.lobby_ready = False
         self._discovery_active = False
+        self._friend_ips_cache = []
+        self._friend_ips_at = 0.0
 
         self.waiting_for_host = False
         self._network_start_config = None
@@ -942,6 +948,34 @@ class Menu:
                 color=(255, 200, 100), weight="medium"
             )
         self.lobby_back.draw(self.screen)
+
+        # Хост: показываем все локальные IP (LAN + виртуальные адаптеры
+        # Radmin VPN / ZeroTier), чтобы друг мог подключиться по IP,
+        # даже если автообнаружение через туннель не проходит.
+        if self.server is not None:
+            bottom = self.lobby_back.rect.bottom
+            for i, ip in enumerate(self._friend_ips()):
+                y = bottom + 18 + i * 22
+                if y > sh - 12:
+                    break
+                draw_text_centered(
+                    self.screen, t("network.your_ip", ip=ip), y,
+                    font_size=19, color=(140, 150, 165), weight="regular"
+                )
+
+    def _friend_ips(self):
+        """Не-loopback IP этого ПК для подключения по IP (кэш 5 сек —
+        перечисление интерфейсов не должно дёргаться каждый кадр)."""
+        now = time.time()
+        if now - self._friend_ips_at > 5.0 or not self._friend_ips_cache:
+            try:
+                ips = [ip for ip, _mask in local_ipv4_interfaces()
+                       if not ip.startswith("127.")]
+            except Exception:
+                ips = []
+            self._friend_ips_cache = ips[:3]
+            self._friend_ips_at = now
+        return self._friend_ips_cache
 
     # =================================================================
 
