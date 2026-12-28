@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 APP_NAME = "botyarapong"
-DEFAULT_VERSION = "1.0.0"
+DEFAULT_VERSION = "1.0.1"
 
 
 # === ПУТИ ===

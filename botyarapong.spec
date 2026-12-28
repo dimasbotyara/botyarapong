@@ -4,7 +4,7 @@ import sys
 
 project_dir = SPECPATH
 version_file = os.path.join(project_dir, "VERSION")
-app_version = "1.0.0"
+app_version = "1.0.1"
 
 datas = [
     (os.path.join(project_dir, "fonts"), "fonts"),
